@@ -223,7 +223,7 @@ func TestLivePostgres(t *testing.T) {
 				{"POST", "/api/accounts/email"},
 				{"POST", "/api/organizations"},
 				{"GET", "/api/organizations/" + orgA + "/users"},
-				{"PUT", "/api/ciphers/share"},
+				{"PUT", "/api/ciphers/" + orgA + "/share"},
 				{"POST", "/api/ciphers/create"},
 				{"POST", "/identity/accounts/register/send-verification-email"},
 			} {
@@ -553,11 +553,11 @@ func TestLivePostgres(t *testing.T) {
 		}
 		// A create whose name fits the grant but whose payload does not leaves no cipher behind.
 		left := g.Ceiling - e.committed(t, orgA) - e.mustTenant(t, orgA).Reserved
-		big, _ := json.Marshal(map[string]any{"collectionIds": []string{}, "cipher": map[string]any{
+		big, _ := json.Marshal(map[string]any{
 			"type": 1, "name": "2.refused|a|b", "encryptedFor": a2.uuid,
 			"login": map[string]any{"password": strings.Repeat("p", int(left)+1)},
-		}})
-		if r := call(t, "POST", r2+"/api/ciphers/create", bearer(tokA2), big); r.code == 200 ||
+		})
+		if r := call(t, "POST", r2+"/api/ciphers", bearer(tokA2), big); r.code == 200 ||
 			!strings.Contains(string(r.body), "quota exceeded") {
 			t.Fatalf("oversized create: %d %s", r.code, r.body)
 		}
