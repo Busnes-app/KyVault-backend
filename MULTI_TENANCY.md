@@ -33,7 +33,14 @@ Two processes share one PostgreSQL database:
   with. No organisation items and nothing in plaintext, so neither staff nor an organisation
   admin can export a member's vault. Every other route, the WebSocket hub and the refresh
   grant refuse export sessions, the export route refuses every other session, and an
-  `export_only` sign-in never creates an account.
+  `export_only` sign-in never creates an account. Attachment bodies come from
+  `GET /api/tenancy/export/attachments/<cipher_id>/<attachment_id>`, which gives a fresh
+  1-minute download link for the caller's own personal items only (`404` otherwise).
+- **Deletion is final.** KyIdentity's `user.deleted` erases the member (as `user.erased`
+  does): personal items, keys, devices and the email, which is then free. A returning person
+  signs in under a new subject and gets a new, empty vault. An account's email is its
+  master-password salt, so the vault never rewrites it. A replayed `user.deleted` finds the
+  tombstone and changes nothing.
 - **Cells (C1–C5):** The shared install scales by cells (`<geography>-<n>` slugs, e.g.
   `eu-west-1`, read from KyIdentity's `/api/suite/orgs` `home_region`, never from a token).
   One deployment serves 1–32 cells configured in `KY_CELLS` (shared tables keyed by
@@ -52,7 +59,8 @@ Two processes share one PostgreSQL database:
 - **Mounted routes.** Multi-tenant mode mounts only the `/api` and `/identity` routes listed in
   `src/api/multi_tenant_routes.txt`; everything else answers `404`. Left out at launch (owner
   decision D17): every organisation, collection, sharing, admin-cipher and public-API route,
-  email change (KyIdentity owns identity) and the registration routes. A test fails when a
+  email change (KyIdentity owns identity), the registration routes, self-service account
+  deletion (KyIdentity erasure is the only way) and custom Duo. A test fails when a
   route is added or removed without updating the list, so upstream merges add no hosted
   surface until it is reviewed.
 - Sends and emergency access are always off in multi-tenant mode (D17): startup refuses
@@ -86,7 +94,7 @@ Two processes share one PostgreSQL database:
 
 A build compiled with the private `hosted` Cargo feature, or the test-only `kye2e` feature,
 which also needs an `SSO_AUTHORITY` host ending with `.test`. Public builds enable neither
-and refuse `TENANCY_MODE=multi` outright. Also an `https://` `SSO_AUTHORITY`, `KY_CELLS` (1–32 unique valid cell slugs `[a-z][a-z0-9-]{0,30}[a-z0-9]`), `SSO_ENABLED=true`
+and refuse `TENANCY_MODE=multi` outright. Also an `https://` `SSO_AUTHORITY`, `KY_CELLS` (1–32 unique valid cell slugs `^[a-z][a-z0-9-]{1,31}$`, the grammar KyIdentity uses), `SSO_ENABLED=true`
 and `SSO_ONLY=true`, `SIGNUPS_ALLOWED=false`, an unset `ADMIN_TOKEN`, a PostgreSQL
 `DATABASE_URL`, an `s3://` `ATTACHMENTS_FOLDER`, `TENANCY_INTERNAL_API_SECRET` of at least
 64 characters with at least 10 distinct ones (`openssl rand -hex 32`), a private
@@ -95,8 +103,14 @@ and `SSO_ONLY=true`, `SIGNUPS_ALLOWED=false`, an unset `ADMIN_TOKEN`, a PostgreS
 `EMAIL_CHANGE_ALLOWED=false`, `SSO_DEBUG_TOKENS=false`, `PUSH_ENABLED=false`,
 `TENANCY_ALLOW_EMERGENCY_ACCESS=false`,
 `HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS=true`, an unset `SIGNUPS_DOMAINS_WHITELIST`,
-`IP_HEADER_TRUSTED_PROXIES` other than `all` or a `/0` range, and a pre-provisioned `rsa_key.pem`.
+`IP_HEADER_TRUSTED_PROXIES` other than `all` or a `/0` range, an external `ICON_SERVICE` (the
+built-in fetcher is unauthenticated and caches on local disk), an `ALLOWED_CONNECT_SRC` that
+lists the bucket's `endpoint=` origin (any value when it has none) while the web vault is on,
+and a pre-provisioned `rsa_key.pem`.
 Replicas must share that key. A replica never generates its own.
+
+The bucket's CORS must also allow `GET` from `DOMAIN`, or the web vault cannot download
+attachments. Startup cannot check that; set it when the bucket is created.
 
 ### Cross-replica disconnects
 
@@ -105,6 +119,25 @@ its own WebSockets and publishes `user_logout` / `tenant_kick` on PostgreSQL
 `NOTIFY TENANCY_PG_NOTIFY_CHANNEL`. Every other replica `LISTEN`s and disconnects the same
 users. No Redis is involved. The rotated security stamps are the real revocation; the
 NOTIFY only makes it immediate for open sockets.
+
+- Every envelope carries a timestamp and an HMAC-SHA256 under a key derived from the shared
+  `rsa_key.pem`. Replicas drop unsigned, forged or over-60-second-old envelopes, so a
+  database role that can `NOTIFY`, such as the worker's, cannot send frames or kicks.
+- A NOTIFY can still be lost (full queue, listener reconnecting). So each socket is checked
+  again on every 15-second ping: unexpired token, same security stamp, user enabled, tenant
+  served. And when a replica's `LISTEN` reconnects, it drops every local socket; clients
+  reconnect and pass the upgrade checks again.
+
+### Stock Bitwarden clients
+
+- Sign-in works only through "Enterprise SSO", then the master password. Prelogin answers
+  unknown emails with stable fake KDF settings, as upstream does.
+- An `export_only` session gets `403` on `/sync`, so stock clients just log out. The
+  restricted export works only in the KyVault web vault: KyIdentity's deletion notice must
+  send members there.
+- The Sends tab still shows, but every Send call fails with `403`.
+- Mobile push needs Bitwarden's relay. Startup refuses `PUSH_ENABLED=true` until the relay
+  and its terms for a commercial multi-tenant service are reviewed.
 
 ## Private management API: `/internal/tenancy/v1/*`
 

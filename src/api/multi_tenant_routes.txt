@@ -13,10 +13,6 @@ POST /api/accounts/key-management/user-key-id
 POST /api/accounts/security-stamp
 POST /api/accounts/verify-email
 POST /api/accounts/verify-email-token
-POST /api/accounts/delete-recover
-POST /api/accounts/delete-recover-token
-POST /api/accounts/delete
-DELETE /api/accounts
 GET /api/accounts/revision-date
 POST /api/accounts/password-hint
 POST /api/accounts/verify-password
@@ -100,10 +96,6 @@ POST /api/two-factor/get-authenticator
 POST /api/two-factor/authenticator
 PUT /api/two-factor/authenticator
 DELETE /api/two-factor/authenticator
-POST /api/two-factor/get-duo
-POST /api/two-factor/duo
-PUT /api/two-factor/duo
-DELETE /api/two-factor/duo
 POST /api/two-factor/get-email
 POST /api/two-factor/send-email-login
 POST /api/two-factor/send-email
@@ -138,6 +130,7 @@ GET /api/tenancy/recovery/personal
 DELETE /api/tenancy/recovery/personal
 POST /api/tenancy/recovery/personal/reset
 GET /api/tenancy/export
+GET /api/tenancy/export/attachments/<cipher_id>/<attachment_id>
 GET /api/settings/domains
 POST /api/settings/domains
 PUT /api/settings/domains

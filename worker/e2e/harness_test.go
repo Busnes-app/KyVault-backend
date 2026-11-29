@@ -743,7 +743,7 @@ func replicaEnv(port string) []string {
 		"DOMAIN=" + domain,
 		"AWS_EC2_METADATA_DISABLED=true",
 		"ROCKET_ADDRESS=127.0.0.1", "ROCKET_PORT=" + port,
-		"WEB_VAULT_ENABLED=false", "LOG_LEVEL=info",
+		"WEB_VAULT_ENABLED=false", "LOG_LEVEL=info", "ICON_SERVICE=duckduckgo",
 		"LOGIN_RATELIMIT_MAX_BURST=1000", // the journey signs in many times a minute
 		"JOB_POLL_INTERVAL_MS=200", "EMERGENCY_REQUEST_TIMEOUT_SCHEDULE=* * * * * *",
 	}, s3Env()...)

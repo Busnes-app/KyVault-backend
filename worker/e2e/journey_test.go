@@ -383,6 +383,49 @@ func TestLiveHostedJourney(t *testing.T) {
 		}
 	})
 
+	t.Run("1e a deleted member's address starts a new vault", func(t *testing.T) {
+		dana := &member{sub: "sub-dana", email: "dana@e2e.test", org: orgA, password: "dana master password"}
+		e.onboard(t, dana)
+		tok := signedIn(t, e.ssoSignIn(t, r1, dana.claims(), dana.device()))
+		dana.addItem(t, r1, tok.AccessToken, "dana secret")
+		ev := map[string]any{"id": dana.sub, "externalId": dana.sub, "userName": "dana", "active": false, "org_id": orgA}
+		deleted := func(n int) {
+			t.Helper()
+			// KyIdentity redelivers under a new event id, so each one reaches the vault.
+			if r := e.webhook(t, "user.deleted", fmt.Sprintf("evt-dana-%d-%d", n, time.Now().UnixNano()), ev); r.code != 200 {
+				t.Fatalf("user.deleted %d: %d %s", n, r.code, r.body)
+			}
+		}
+		deleted(1)
+		deleted(2)
+		if n := e.num(t, "SELECT count(*) FROM users WHERE email = $1", dana.email); n != 0 {
+			t.Fatal("user.deleted kept the account and its email")
+		}
+		if n := e.num(t, "SELECT count(*) FROM ciphers WHERE user_uuid = $1", dana.uuid); n != 0 {
+			t.Fatal("user.deleted kept the vault items")
+		}
+
+		// The address returns as a new KyIdentity user in another org: a new, empty vault.
+		again := &member{sub: "sub-dana-2", email: dana.email, org: orgB, password: "a new master password"}
+		e.onboard(t, again)
+		if again.uuid == dana.uuid {
+			t.Fatal("the returning address got the old account")
+		}
+		tok = signedIn(t, e.ssoSignIn(t, r2, again.claims(), again.device()))
+		key := again.unlock(t, tok)
+		if got := items(t, call(t, "GET", r2+"/api/sync", bearer(tok.AccessToken), nil), key); len(got) != 0 {
+			t.Fatalf("new vault is not empty: %v", got)
+		}
+		// A late replay of the old subject's deletion leaves the new account alone.
+		deleted(3)
+		if n := e.num(t, "SELECT count(*) FROM users WHERE uuid = $1 AND enabled", again.uuid); n != 1 {
+			t.Fatal("a replayed user.deleted touched the new account")
+		}
+		if r := call(t, "GET", r1+"/api/sync", bearer(tok.AccessToken), nil); r.code != 200 {
+			t.Fatalf("new account after replay: %d %s", r.code, r.body)
+		}
+	})
+
 	t.Run("2 Personal Recovery Kit recovers the vault key", func(t *testing.T) {
 		for _, m := range []*member{alice, bob} {
 			tok := signedIn(t, e.ssoSignIn(t, r1, m.claims(), m.device()))
@@ -536,6 +579,12 @@ func TestLiveHostedJourney(t *testing.T) {
 				t.Fatalf("bob's sync shows item %s", id)
 			}
 		}
+		// L5: another tenant's member answers like a missing user.
+		for _, id := range []string{alice.uuid, "a0000000-0000-4000-8000-0000000000ff"} {
+			if r := call(t, "GET", r2+"/api/users/"+id+"/public-key", bearer(tb), nil); r.code != 404 {
+				t.Fatalf("bob reading public key %s: want 404, got %d %s", id, r.code, r.body)
+			}
+		}
 		// Bob's subject presented with orgA's org_id is refused, and gains no access.
 		if r := e.ssoSignIn(t, r1, with(bob.claims(), "org_id", orgA), bob.device()); r.code != 403 {
 			t.Fatalf("cross-org sign-in: want 403, got %d %s", r.code, r.body)
@@ -567,9 +616,30 @@ func TestLiveHostedJourney(t *testing.T) {
 		if r := e.ssoSignIn(t, r1, export(alice), alice.device()); r.code != 403 {
 			t.Fatalf("export-only sign-in while orgA is active: want 403, got %d %s", r.code, r.body)
 		}
+		// Attachment bodies are part of the export too (M5).
+		var att struct {
+			AttachmentID string `json:"attachmentId"`
+		}
+		createAttachment(t, r1, aliceOld, ids[alice.sub], 64).json(t, &att)
+		if r := uploadAttachment(t, r1, aliceOld, ids[alice.sub], att.AttachmentID, 64); r.code != 200 {
+			t.Fatalf("upload alice's attachment: %d %s", r.code, r.body)
+		}
+		attPath := "/api/tenancy/export/attachments/" + ids[alice.sub] + "/" + att.AttachmentID
+		if r := call(t, "GET", r1+attPath, bearer(aliceOld), nil); r.code != 403 {
+			t.Fatalf("an ordinary session used the export attachment route: %d %s", r.code, r.body)
+		}
 
 		e.kyid.setOrg(orgA, "deletion_scheduled", true, cellA)
 		e.waitStatus(t, orgA, "deletion_scheduled")
+		// L5: before the device check, a member of a closing org looks like nobody.
+		authRequest := func(email string) resp {
+			body, _ := json.Marshal(map[string]any{"email": email, "deviceIdentifier": "00000000-0000-4000-8000-0000000000ff",
+				"accessCode": "x", "publicKey": "x"})
+			return call(t, "POST", r1+"/api/auth-requests", map[string]string{"Content-Type": "application/json"}, body)
+		}
+		if a, n := authRequest(alice.email), authRequest("nobody@e2e.test"); a.code != n.code || !bytes.Equal(a.body, n.body) {
+			t.Fatalf("auth request tells a closing org (%d %s) from no account (%d %s)", a.code, a.body, n.code, n.body)
+		}
 		if c := revisionDate(t, r2, aliceOld); c == 200 {
 			t.Fatal("an ordinary session survived the deletion schedule")
 		}
@@ -613,9 +683,26 @@ func TestLiveHostedJourney(t *testing.T) {
 				t.Fatalf("export item %s: deletedDate %v", c.ID, c.DeletedDate)
 			}
 		}
+		var link struct {
+			URL string `json:"url"`
+		}
+		ar := call(t, "GET", r2+attPath, bearer(tok.AccessToken), nil)
+		if ar.code != 200 {
+			t.Fatalf("export attachment link: %d %s", ar.code, ar.body)
+		}
+		ar.json(t, &link)
+		if body := call(t, "GET", link.URL, nil, nil); body.code != 200 || !bytes.Equal(body.body, bytes.Repeat([]byte{0x5a}, 64)) {
+			t.Fatalf("export attachment body: %d, %d bytes", body.code, len(body.body))
+		}
 		carolTok := signedIn(t, e.ssoSignIn(t, r1, export(carol), carol.device())).AccessToken
 		if got := items(t, call(t, "GET", r2+"/api/tenancy/export", bearer(carolTok), nil), carol.userKey); len(got) != 1 || got[ids[carol.sub]] != carol.email+" secret" {
 			t.Fatalf("carol's export: %v", got)
+		}
+		// Another member's attachment, or a wrong pairing, is not found.
+		for _, path := range []string{attPath, "/api/tenancy/export/attachments/" + ids[carol.sub] + "/" + att.AttachmentID} {
+			if r := call(t, "GET", r1+path, bearer(carolTok), nil); r.code != 404 {
+				t.Fatalf("carol's export session on %s: want 404, got %d %s", path, r.code, r.body)
+			}
 		}
 
 		// The export session reaches nothing else.
@@ -698,5 +785,18 @@ func TestLiveHostedJourney(t *testing.T) {
 		if r := e.ssoSignIn(t, r1, export(alice), alice.device()); r.code == 200 {
 			t.Fatalf("export-only sign-in after the C4 fence: %s", r.body)
 		}
+	})
+
+	// Last: it spends this address's unauthenticated budget.
+	t.Run("6 knowndevice is rate limited", func(t *testing.T) {
+		hdr := map[string]string{"X-Request-Email": b64([]byte(bob.email)), "X-Device-Identifier": bob.device()}
+		for i := range 60 {
+			if r := call(t, "GET", r1+"/api/devices/knowndevice", hdr, nil); r.code == 429 {
+				return
+			} else if r.code != 200 {
+				t.Fatalf("knowndevice %d: %d %s", i, r.code, r.body)
+			}
+		}
+		t.Fatal("60 unauthenticated knowndevice lookups were never limited")
 	})
 }

@@ -102,6 +102,16 @@ fn ensure_tenant_cell_served(conn: &mut DbConnInner, tid: &str, served_cells: &[
     Ok(t)
 }
 
+/// Tenant IDs become object-key prefixes: the worker's `safeTenant` pattern, so no `/` or `..` (L3).
+fn check_tenant_id(field: &str, value: &str) -> OpResult<()> {
+    let ok =
+        (1..=128).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !ok {
+        return Err(bad_request(&format!("Invalid {field}")));
+    }
+    Ok(())
+}
+
 fn check_id(field: &str, value: &str, max: usize) -> OpResult<()> {
     if value.trim().is_empty() || value.len() > max {
         return Err(bad_request(&format!("Invalid {field}")));
@@ -329,7 +339,7 @@ pub fn reconcile_orgs(
     }
     let mut quotas = Vec::with_capacity(req.orgs.len());
     for org in &req.orgs {
-        check_id("org id", &org.id, MAX_ID_LEN)?;
+        check_tenant_id("org id", &org.id)?;
         if !ORG_STATUSES.contains(&org.status.as_str()) {
             return Err(bad_request("Invalid org status"));
         }
@@ -474,7 +484,7 @@ pub fn logout_user(
     check_subject(&req.issuer, &req.subject)?;
     let req_tid = req.tenant_id.as_deref().filter(|t| !t.is_empty());
     if let Some(tid) = req_tid {
-        check_id("tenant_id", tid, MAX_ID_LEN)?;
+        check_tenant_id("tenant_id", tid)?;
     }
     conn.transaction(|conn| {
         if let Some(tid) = req_tid {
@@ -529,10 +539,13 @@ pub fn sync_user(
     check_subject(&req.issuer, &req.subject)?;
     let req_tid = req.tenant_id.as_deref().filter(|t| !t.is_empty());
     if let Some(tid) = req_tid {
-        check_id("tenant_id", tid, MAX_ID_LEN)?;
+        check_tenant_id("tenant_id", tid)?;
     }
     if req.display_name.as_ref().is_some_and(|n| n.chars().count() > MAX_NAME_LEN) {
         return Err(bad_request("display_name too long"));
+    }
+    if req.event_type == "user.deleted" {
+        return delete_user(conn, req, served_cells, now);
     }
     let now_dt = naive(now);
     conn.transaction(|conn| {
@@ -566,11 +579,7 @@ pub fn sync_user(
         let user_tenant_id = user_tenant.as_deref().ok_or_else(cell_not_served_err)?;
         let tenant = ensure_tenant_cell_served(conn, user_tenant_id, served_cells)?;
 
-        if req.event_type == "user.deleted" || !req.active {
-            diesel::update(users::table.find(&uid)).set(users::enabled.eq(false)).execute(conn)?;
-            fence_user(conn, &uid, now_dt)?;
-            kicks.users.push(UserId::from(uid.clone()));
-        } else {
+        if req.active {
             if let Some(name) = req.display_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
                 diesel::update(users::table.find(&uid))
                     .set((users::name.eq(name), users::updated_at.eq(now_dt)))
@@ -579,6 +588,10 @@ pub fn sync_user(
             if tenant.is_active() && tenant.authority_refreshed_at.is_some() {
                 diesel::update(users::table.find(&uid)).set(users::enabled.eq(true)).execute(conn)?;
             }
+        } else {
+            diesel::update(users::table.find(&uid)).set(users::enabled.eq(false)).execute(conn)?;
+            fence_user(conn, &uid, now_dt)?;
+            kicks.users.push(UserId::from(uid.clone()));
         }
         Ok((
             UserStatusResponse {
@@ -588,6 +601,44 @@ pub fn sync_user(
             kicks,
         ))
     })
+}
+
+/// KyIdentity deletion is final (owner, 29 Nov): erase the subject wherever it lives, which
+/// frees its email for a new vault. An account's email is its KDF salt, so it is never rewritten.
+fn delete_user(
+    conn: &mut DbConnInner,
+    req: &SyncRequest,
+    served_cells: &[String],
+    now: i64,
+) -> OpResult<(UserStatusResponse, Kicks)> {
+    let found = find_sso_user(conn, &req.issuer, &req.subject, None)?;
+    let tenant_id = match &found {
+        Some((_, utid)) => utid.clone(),
+        None => req.tenant_id.clone().filter(|t| !t.is_empty()),
+    };
+    if found.is_none() && tenant_id.is_none() && tombstone_tenant(conn, &req.issuer, &req.subject)?.is_none() {
+        let status = UserStatusResponse {
+            status: "not_found",
+            user_uuid: None,
+        };
+        return Ok((status, Kicks::default()));
+    }
+    let erase = EraseRequest {
+        issuer: req.issuer.clone(),
+        subject: req.subject.clone(),
+        tenant_id,
+        revision: 0,
+    };
+    let (r, kicks) = erase_user(conn, &erase, served_cells, now)?;
+    let status = UserStatusResponse {
+        status: if r.user_existed {
+            "erased"
+        } else {
+            "erased_tombstone"
+        },
+        user_uuid: None,
+    };
+    Ok((status, kicks))
 }
 
 #[derive(Debug, Deserialize)]
@@ -618,7 +669,7 @@ pub fn erase_user(
     check_subject(&req.issuer, &req.subject)?;
     let req_tid = req.tenant_id.as_deref().filter(|t| !t.is_empty());
     if let Some(tid) = req_tid {
-        check_id("tenant_id", tid, MAX_ID_LEN)?;
+        check_tenant_id("tenant_id", tid)?;
     }
     let now_dt = naive(now);
     conn.transaction(|conn| {
@@ -778,7 +829,7 @@ pub fn purge_begin(
     now: i64,
 ) -> OpResult<(PurgeResponse, Kicks)> {
     ensure_served_cells_configured(served_cells)?;
-    check_id("tenant_id", tenant_id, MAX_ID_LEN)?;
+    check_tenant_id("tenant_id", tenant_id)?;
     let now_dt = naive(now);
     conn.transaction(|conn| {
         let mut kicks = Kicks::default();
@@ -1381,7 +1432,7 @@ pub fn storage_apply(
         return Err(bad_request("Too many results"));
     }
     for r in &req.results {
-        check_id("org_id", &r.org_id, MAX_ID_LEN)?;
+        check_tenant_id("org_id", &r.org_id)?;
         if !["ok", "stale", "unknown_org"].contains(&r.result.as_str()) {
             return Err(bad_request("Invalid result"));
         }
@@ -1500,7 +1551,7 @@ pub fn storage_repair_seq(
     served_cells: &[String],
 ) -> OpResult<RepairSeqResponse> {
     ensure_served_cells_configured(served_cells)?;
-    check_id("org_id", &req.org_id, MAX_ID_LEN)?;
+    check_tenant_id("org_id", &req.org_id)?;
     conn.transaction(|conn| {
         let t = ensure_tenant_cell_served(conn, &req.org_id, served_cells)?;
         if req.next_seq <= t.storage_report_seq {
@@ -1790,6 +1841,10 @@ mod tests {
         for orgs in [
             vec![snap("t", "bogus", true, 1)],
             vec![snap("", "active", true, 1)],
+            // Tenant IDs become object-key prefixes (L3).
+            vec![snap("..", "active", true, 1)],
+            vec![snap("a/b", "active", true, 1)],
+            vec![snap(&"t".repeat(129), "active", true, 1)],
             vec![bad_quotas],
             vec![bad_cell],
             (0..=MAX_BATCH).map(|i| snap(&i.to_string(), "active", true, 1)).collect(),
@@ -1857,7 +1912,7 @@ mod tests {
         assert!(sync_user(c, &req("user.bogus", "sub1", true), &cells(), NOW).is_err());
         assert_eq!(sync_user(c, &req("user.updated", "nobody", true), &cells(), NOW).unwrap().0.status, "not_found");
 
-        let (r, kicks) = sync_user(c, &req("user.deleted", "sub1", true), &cells(), NOW).unwrap();
+        let (r, kicks) = sync_user(c, &req("user.updated", "sub1", false), &cells(), NOW).unwrap();
         assert_eq!(r.status, "ok");
         assert_eq!(kicks.users.len(), 1);
         assert!(!enabled(c));
@@ -1880,6 +1935,63 @@ mod tests {
             "erased_tombstone"
         );
         assert!(!enabled(c));
+    }
+
+    #[test]
+    fn user_deleted_erases_and_frees_the_email_in_any_tenant() {
+        let c = &mut test_sqlite_conn();
+        active_tenant(c, "t1");
+        active_tenant(c, "t2");
+        user(c, "u1", "t1", "sub1");
+        cipher(c, "pc", Some("u1"), None, "t1");
+        let deleted = |tenant: Option<&str>| SyncRequest {
+            event_type: "user.deleted".to_owned(),
+            issuer: ISS.to_owned(),
+            subject: "sub1".to_owned(),
+            tenant_id: tenant.map(str::to_owned),
+            display_name: None,
+            active: false,
+        };
+        let users_with_email =
+            |c: &mut DbConnInner| users::table.filter(users::email.eq("u1@example.com")).count().get_result::<i64>(c);
+
+        // The event names another tenant: the subject is still erased where it lives.
+        let (r, kicks) = sync_user(c, &deleted(Some("t2")), &cells(), NOW).unwrap();
+        assert_eq!((r.status, kicks.users.len()), ("erased", 1));
+        assert_eq!(users_with_email(c).unwrap(), 0, "email released");
+        assert_eq!(ciphers::table.count().get_result::<i64>(c).unwrap(), 0);
+        let stone: String = tenant_erased_subjects::table
+            .find((ISS, "sub1"))
+            .select(tenant_erased_subjects::tenant_id)
+            .first(c)
+            .unwrap();
+        assert_eq!(stone, "t1");
+
+        // A new person with the same address, in another tenant, gets an empty vault.
+        user(c, "u2", "t2", "sub2");
+        diesel::update(users::table.find("u2")).set(users::email.eq("u1@example.com")).execute(c).unwrap();
+
+        // Replays, with or without a tenant, are no-ops and never touch the new account.
+        for tenant in [Some("t1"), Some("t2"), None] {
+            let (r, kicks) = sync_user(c, &deleted(tenant), &cells(), NOW).unwrap();
+            assert_eq!((r.status, kicks.users.len()), ("erased_tombstone", 0));
+        }
+        assert_eq!(users_with_email(c).unwrap(), 1);
+        assert_eq!(stamp(c, "u2"), "stamp-u2");
+        let created = SyncRequest {
+            event_type: "user.created".to_owned(),
+            active: true,
+            ..deleted(Some("t1"))
+        };
+        assert_eq!(sync_user(c, &created, &cells(), NOW).unwrap().0.status, "erased_tombstone");
+
+        // Never seen and no tenant: nothing to erase or record.
+        let unknown = SyncRequest {
+            subject: "never-seen".to_owned(),
+            ..deleted(None)
+        };
+        assert_eq!(sync_user(c, &unknown, &cells(), NOW).unwrap().0.status, "not_found");
+        assert_eq!(tenant_erased_subjects::table.count().get_result::<i64>(c).unwrap(), 1);
     }
 
     #[test]

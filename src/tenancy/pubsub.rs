@@ -1,6 +1,7 @@
 use std::sync::{LazyLock, OnceLock};
 
-use data_encoding::BASE64;
+use data_encoding::{BASE64, HEXLOWER};
+use ring::hmac;
 use tokio::sync::mpsc;
 
 #[cfg(postgresql)]
@@ -11,6 +12,17 @@ use crate::{db::models::UserId, util::get_uuid};
 pub static INSTANCE_ID: LazyLock<String> = LazyLock::new(get_uuid);
 
 static PUBLISH_TX: OnceLock<mpsc::Sender<String>> = OnceLock::new();
+
+/// Signs every envelope (L1). Derived from the shared RSA key, so only replicas hold it: a
+/// database role that can NOTIFY, such as the worker's, cannot forge a frame or a kick.
+static NOTIFY_KEY: OnceLock<hmac::Key> = OnceLock::new();
+
+/// Envelopes older (or newer) than this are refused, which bounds a replay.
+const MAX_SKEW_SECS: i64 = 60;
+
+pub fn set_notify_key(key: hmac::Key) {
+    drop(NOTIFY_KEY.set(key));
+}
 
 /// Outgoing frames buffered while the listener reconnects; beyond this they are dropped.
 #[cfg(postgresql)]
@@ -42,6 +54,47 @@ pub struct PgNotifyEnvelope {
     pub tenant_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_b64: Option<String>,
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+}
+
+impl PgNotifyEnvelope {
+    fn new(kind: &str, user_id: Option<String>, tenant_id: Option<String>, payload_b64: Option<String>) -> Self {
+        Self {
+            origin: INSTANCE_ID.clone(),
+            kind: kind.to_owned(),
+            user_id,
+            tenant_id,
+            payload_b64,
+            at: 0,
+            mac: None,
+        }
+    }
+}
+
+/// JSON with `at` and a MAC over the JSON without it. None without a key (no fan-out then).
+fn seal(key: Option<&hmac::Key>, mut env: PgNotifyEnvelope, now: i64) -> Option<String> {
+    let key = key?;
+    env.at = now;
+    env.mac = None;
+    let unsigned = serde_json::to_string(&env).ok()?;
+    env.mac = Some(HEXLOWER.encode(hmac::sign(key, unsigned.as_bytes()).as_ref()));
+    serde_json::to_string(&env).ok()
+}
+
+/// The envelope only if its MAC verifies under `key` and it is fresh.
+fn open(key: Option<&hmac::Key>, payload: &str, now: i64) -> Option<PgNotifyEnvelope> {
+    let mut env: PgNotifyEnvelope = serde_json::from_str(payload).ok()?;
+    let mac = HEXLOWER.decode(env.mac.take()?.as_bytes()).ok()?;
+    let unsigned = serde_json::to_string(&env).ok()?;
+    hmac::verify(key?, unsigned.as_bytes(), &mac).ok()?;
+    ((now - env.at).abs() <= MAX_SKEW_SECS).then_some(env)
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
 }
 
 /// Publishes a raw SignalR/MessagePack binary frame for a user across all replicas.
@@ -49,14 +102,8 @@ pub fn publish_ws_frame(user_id: &UserId, payload: &[u8]) {
     if PUBLISH_TX.get().is_none() {
         return;
     }
-    let env = PgNotifyEnvelope {
-        origin: INSTANCE_ID.clone(),
-        kind: "ws_frame".to_owned(),
-        user_id: Some(user_id.to_string()),
-        tenant_id: None,
-        payload_b64: Some(BASE64.encode(payload)),
-    };
-    if let Ok(json_str) = serde_json::to_string(&env) {
+    let env = PgNotifyEnvelope::new("ws_frame", Some(user_id.to_string()), None, Some(BASE64.encode(payload)));
+    if let Some(json_str) = seal(NOTIFY_KEY.get(), env, now()) {
         if json_str.len() <= 7_500 {
             enqueue("ws_frame", json_str);
         } else {
@@ -67,15 +114,9 @@ pub fn publish_ws_frame(user_id: &UserId, payload: &[u8]) {
 
 /// Publishes an immediate user logout & WebSocket disconnect across all replicas.
 pub fn publish_user_logout(user_id: &UserId) {
-    let env = PgNotifyEnvelope {
-        origin: INSTANCE_ID.clone(),
-        kind: "user_logout".to_owned(),
-        user_id: Some(user_id.to_string()),
-        tenant_id: None,
-        payload_b64: None,
-    };
-    if let Ok(json_str) = serde_json::to_string(&env) {
-        enqueue(&env.kind, json_str);
+    let env = PgNotifyEnvelope::new("user_logout", Some(user_id.to_string()), None, None);
+    if let Some(json_str) = seal(NOTIFY_KEY.get(), env, now()) {
+        enqueue("user_logout", json_str);
     }
 }
 
@@ -85,26 +126,17 @@ pub(crate) fn is_safe_pg_ident(s: &str) -> bool {
 
 /// Publishes an immediate tenant-wide disconnect across all replicas.
 pub fn publish_tenant_kick(tenant_id: &str) {
-    let env = PgNotifyEnvelope {
-        origin: INSTANCE_ID.clone(),
-        kind: "tenant_kick".to_owned(),
-        user_id: None,
-        tenant_id: Some(tenant_id.to_owned()),
-        payload_b64: None,
-    };
-    if let Ok(json_str) = serde_json::to_string(&env) {
-        enqueue(&env.kind, json_str);
+    let env = PgNotifyEnvelope::new("tenant_kick", None, Some(tenant_id.to_owned()), None);
+    if let Some(json_str) = seal(NOTIFY_KEY.get(), env, now()) {
+        enqueue("tenant_kick", json_str);
     }
 }
 
 #[cfg(postgresql)]
 fn handle_remote_envelope(payload: &str) {
-    let env: PgNotifyEnvelope = match serde_json::from_str(payload) {
-        Ok(e) => e,
-        Err(e) => {
-            warn!("Ignoring malformed PG NOTIFY payload: {e}");
-            return;
-        }
+    let Some(env) = open(NOTIFY_KEY.get(), payload, now()) else {
+        warn!("Ignoring a PG NOTIFY payload that is malformed, unsigned, forged or stale");
+        return;
     };
 
     if env.origin == *INSTANCE_ID {
@@ -217,7 +249,12 @@ pub fn start_pg_notify_loop() {
 
     use futures::StreamExt;
 
-    async fn connect_and_listen(db_url: &str, channel: &str, rx: &mut mpsc::Receiver<String>) -> Result<(), String> {
+    async fn connect_and_listen(
+        db_url: &str,
+        channel: &str,
+        rx: &mut mpsc::Receiver<String>,
+        reconnect: bool,
+    ) -> Result<(), String> {
         let (url, tls) = listener_url(db_url)?;
         let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<String>();
 
@@ -281,6 +318,10 @@ pub fn start_pg_notify_loop() {
 
         client.batch_execute(&format!("LISTEN \"{channel}\"")).await.map_err(|e| format!("LISTEN failed: {e}"))?;
         info!("PostgreSQL LISTEN/NOTIFY fanout active on channel '{channel}' (instance {})", *INSTANCE_ID);
+        if reconnect {
+            // Kicks sent while this replica was not listening are lost: make every socket reconnect.
+            WS_USERS.drop_all_local();
+        }
 
         loop {
             tokio::select! {
@@ -329,8 +370,11 @@ pub fn start_pg_notify_loop() {
 
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(500);
+        let mut reconnect = false;
         loop {
-            match connect_and_listen(&db_url, &channel, &mut rx).await {
+            let result = connect_and_listen(&db_url, &channel, &mut rx, reconnect).await;
+            reconnect = true;
+            match result {
                 Ok(()) => {
                     warn!("PostgreSQL LISTEN connection closed; reconnecting...");
                     backoff = Duration::from_millis(500);
@@ -347,6 +391,30 @@ pub fn start_pg_notify_loop() {
 
 #[cfg(not(postgresql))]
 pub fn start_pg_notify_loop() {}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::*;
+
+    #[test]
+    fn only_fresh_envelopes_signed_by_a_replica_open() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"replica key");
+        let other = hmac::Key::new(hmac::HMAC_SHA256, b"worker guess");
+        let kick = || PgNotifyEnvelope::new("tenant_kick", None, Some("t1".to_owned()), None);
+        let sealed = seal(Some(&key), kick(), 1000).unwrap();
+        assert_eq!(open(Some(&key), &sealed, 1030).unwrap().tenant_id.as_deref(), Some("t1"));
+
+        assert!(seal(None, kick(), 1000).is_none(), "no key, no fan-out");
+        assert!(open(None, &sealed, 1000).is_none());
+        assert!(open(Some(&other), &sealed, 1000).is_none(), "wrong key");
+        assert!(open(Some(&key), &sealed, 1000 + MAX_SKEW_SECS + 1).is_none(), "stale replay");
+        assert!(open(Some(&key), &sealed.replace("\"t1\"", "\"t2\""), 1000).is_none(), "tampered");
+        let unsigned = serde_json::to_string(&kick()).unwrap();
+        assert!(open(Some(&key), &unsigned, 0).is_none(), "unsigned, as any NOTIFY-capable role could send");
+        let forged = seal(Some(&other), kick(), 1000).unwrap();
+        assert!(open(Some(&key), &forged, 1000).is_none());
+    }
+}
 
 #[cfg(all(test, postgresql))]
 mod tests {

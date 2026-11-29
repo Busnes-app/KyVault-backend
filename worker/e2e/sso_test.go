@@ -152,6 +152,10 @@ func (e *env) ssoSignIn(t *testing.T, base string, claims map[string]any, device
 	res := hop(base+"/identity/connect/authorize?"+q.Encode(), "")
 	var cookie string
 	for _, c := range res.Cookies() {
+		// Plain HTTP to the replica, yet hosted always marks the cookie Secure (L8).
+		if !c.Secure {
+			t.Fatalf("binding cookie %s is not Secure", c.Name)
+		}
 		cookie = c.Name + "=" + c.Value
 	}
 	toIdP, err := url.Parse(res.Header.Get("Location"))

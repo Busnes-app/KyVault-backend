@@ -225,6 +225,12 @@ func TestLivePostgres(t *testing.T) {
 				{"GET", "/api/organizations/" + orgA + "/users"},
 				{"PUT", "/api/ciphers/" + orgA + "/share"},
 				{"POST", "/identity/accounts/register/send-verification-email"},
+				// KyIdentity erasure is the only way to delete an account (L6); no custom Duo host (L7).
+				{"DELETE", "/api/accounts"},
+				{"POST", "/api/accounts/delete"},
+				{"POST", "/api/accounts/delete-recover"},
+				{"PUT", "/api/two-factor/duo"},
+				{"POST", "/api/two-factor/get-duo"},
 			} {
 				if r := call(t, c.method, base+c.path, nil, []byte("{}")); r.code != 404 {
 					t.Fatalf("%s %s%s: want 404, got %d", c.method, base, c.path, r.code)
@@ -390,6 +396,16 @@ func TestLivePostgres(t *testing.T) {
 		if wsB.closedWithin(2 * time.Second) {
 			t.Fatal("replica 2 closed tenant B's hub connection")
 		}
+		// L1: a NOTIFY from any database role, unsigned or with a guessed MAC, kicks nobody.
+		for _, forged := range []string{
+			fmt.Sprintf(`{"origin":"x","kind":"tenant_kick","tenant_id":"%s"}`, orgB),
+			fmt.Sprintf(`{"origin":"x","kind":"tenant_kick","tenant_id":"%s","at":%d,"mac":"%s"}`, orgB, time.Now().Unix(), strings.Repeat("ab", 32)),
+		} {
+			e.exec(t, "SELECT /* forged */ pg_notify('kyvault_notify', $1)", forged)
+		}
+		if wsB.closedWithin(3 * time.Second) {
+			t.Fatal("a forged NOTIFY closed tenant B's hub connection")
+		}
 		if c := revisionDate(t, r2, oldA2); c == 200 {
 			t.Fatal("replica 2 still accepts tenant A's old token")
 		}
@@ -406,6 +422,38 @@ func TestLivePostgres(t *testing.T) {
 		})
 		if c := revisionDate(t, r2, e.accessToken(t, a2)); c != 200 {
 			t.Fatalf("reactivated tenant A rejected on r2: %d", c)
+		}
+	})
+
+	t.Run("3b hub sockets are re-checked without a NOTIFY", func(t *testing.T) {
+		// The stamp changes in the database alone, so no kick is ever sent.
+		ws := dialHub(t, r2, e.accessToken(t, b1))
+		stamp, _ := e.stamp(t, b1)
+		e.exec(t, "UPDATE users SET security_stamp = $1 WHERE uuid = $2", stamp+"-x", b1.uuid)
+		closed := ws.closedWithin(20 * time.Second)
+		e.exec(t, "UPDATE users SET security_stamp = $1 WHERE uuid = $2", stamp, b1.uuid)
+		if !closed {
+			t.Fatal("a socket outlived its session's security stamp")
+		}
+
+		// An access token that expires closes its socket.
+		now := time.Now().Unix()
+		short := signRS256(e.vaultKey, map[string]any{"alg": "RS256", "typ": "JWT"}, map[string]any{
+			"nbf": now - 5, "exp": now + 3, "iss": domain + "|login", "sub": b1.uuid,
+			"premium": true, "name": b1.uuid, "email": b1.uuid + "@e2e.test", "email_verified": true,
+			"sstamp": stamp, "device": b1.device(), "devicetype": "Linux", "client_id": "web",
+			"scope": []string{"api", "offline_access"}, "amr": []string{"Application"}, "tid": b1.tenant,
+		})
+		if !dialHub(t, r2, short).closedWithin(20 * time.Second) {
+			t.Fatal("a socket outlived its access token")
+		}
+
+		// The replicas' LISTEN connections drop: kicks may have been lost, so every socket goes.
+		ws = dialHub(t, r2, e.accessToken(t, b1))
+		e.exec(t, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+			WHERE pid <> pg_backend_pid() AND (query LIKE 'LISTEN %' OR query = 'SELECT pg_notify($1, $2)')`)
+		if !ws.closedWithin(10 * time.Second) {
+			t.Fatal("a socket survived the listener reconnect")
 		}
 	})
 
@@ -850,8 +898,9 @@ func TestLivePostgres(t *testing.T) {
 		if r := e.webhook(t, "user.deleted", id, ev); r.code != 200 || !strings.Contains(string(r.body), `"ok"`) {
 			t.Fatalf("webhook retry: %d %s", r.code, r.body)
 		}
-		if e.num(t, "SELECT count(*) FROM users WHERE uuid = $1 AND enabled", a3.uuid) != 0 {
-			t.Fatal("user.deleted did not disable the user")
+		// Deletion is final: the account is erased, not disabled.
+		if e.num(t, "SELECT count(*) FROM users WHERE uuid = $1", a3.uuid) != 0 {
+			t.Fatal("user.deleted did not erase the user")
 		}
 		if r := e.webhook(t, "user.deleted", id, ev); r.code != 200 || !strings.Contains(string(r.body), "duplicate") {
 			t.Fatalf("webhook replay: %d %s", r.code, r.body)
