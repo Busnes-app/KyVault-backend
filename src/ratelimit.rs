@@ -27,8 +27,18 @@ static LIMITER_UNAUTHENTICATED: LazyLock<Limiter> = LazyLock::new(|| {
     )
 });
 
+/// Past this many addresses, idle ones (back to a full burst) are dropped, so the maps shrink (L2).
+const PRUNE_AT: usize = 10_000;
+
+fn check(limiter: &Limiter, ip: &IpAddr) -> Result<(), ()> {
+    if limiter.len() >= PRUNE_AT {
+        limiter.retain_recent();
+    }
+    limiter.check_key(ip).map_err(drop)
+}
+
 pub fn check_limit_unauthenticated(ip: &IpAddr) -> Result<(), Error> {
-    match LIMITER_UNAUTHENTICATED.check_key(ip) {
+    match check(&LIMITER_UNAUTHENTICATED, ip) {
         Ok(()) => Ok(()),
         Err(_e) => {
             err_code!("Too many requests", 429);
@@ -37,7 +47,7 @@ pub fn check_limit_unauthenticated(ip: &IpAddr) -> Result<(), Error> {
 }
 
 pub fn check_limit_login(ip: &IpAddr) -> Result<(), Error> {
-    match LIMITER_LOGIN.check_key(ip) {
+    match check(&LIMITER_LOGIN, ip) {
         Ok(()) => Ok(()),
         Err(_e) => {
             err_code!("Too many login requests", 429);
@@ -46,10 +56,27 @@ pub fn check_limit_login(ip: &IpAddr) -> Result<(), Error> {
 }
 
 pub fn check_limit_admin(ip: &IpAddr) -> Result<(), Error> {
-    match LIMITER_ADMIN.check_key(ip) {
+    match check(&LIMITER_ADMIN, ip) {
         Ok(()) => Ok(()),
         Err(_e) => {
             err_code!("Too many admin requests", 429);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_addresses_are_dropped() {
+        let quota = Quota::with_period(Duration::from_millis(1)).unwrap();
+        let limiter: Limiter = RateLimiter::keyed(quota);
+        for i in 0..PRUNE_AT as u32 {
+            check(&limiter, &IpAddr::from(i.to_be_bytes())).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        check(&limiter, &IpAddr::from([255, 255, 255, 255])).unwrap();
+        assert!(limiter.len() <= 1, "{} addresses kept", limiter.len());
     }
 }

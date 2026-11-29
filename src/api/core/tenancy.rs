@@ -19,7 +19,10 @@ use crate::{
     crypto::ct_eq,
     db::{
         DbConn,
-        models::{Cipher, EventType, Folder, Tenant, TenantRecoveryBundle, User, UserPatch},
+        models::{
+            Attachment, AttachmentId, Cipher, CipherId, EventType, Folder, Tenant, TenantRecoveryBundle, User,
+            UserPatch,
+        },
     },
 };
 
@@ -35,6 +38,7 @@ pub fn routes() -> Vec<Route> {
         delete_personal_recovery,
         reset_with_personal_recovery,
         get_restricted_export,
+        get_restricted_export_attachment,
     ]
 }
 
@@ -342,6 +346,29 @@ async fn get_restricted_export(headers: ExportHeaders, conn: DbConn) -> JsonResu
         "folders": folders,
         "ciphers": ciphers,
     })))
+}
+
+/// A fresh download link for an attachment of one of the caller's own personal items, so the
+/// restricted export can save attachment bodies (M5). The ordinary route refuses export sessions.
+#[get("/tenancy/export/attachments/<cipher_id>/<attachment_id>")]
+async fn get_restricted_export_attachment(
+    cipher_id: CipherId,
+    attachment_id: AttachmentId,
+    headers: ExportHeaders,
+    conn: DbConn,
+) -> JsonResult {
+    let Headers {
+        host,
+        user,
+        ..
+    } = headers.0;
+    let owned = Cipher::find_by_uuid(&cipher_id, &conn)
+        .await
+        .is_some_and(|c| c.user_uuid.as_ref() == Some(&user.uuid) && c.organization_uuid.is_none());
+    match Attachment::find_by_id(&attachment_id, &conn).await {
+        Some(a) if owned && a.cipher_uuid == cipher_id => Ok(Json(a.to_json(&host, &conn).await?)),
+        _ => err_code!("Attachment not found", 404),
+    }
 }
 
 #[cfg(test)]

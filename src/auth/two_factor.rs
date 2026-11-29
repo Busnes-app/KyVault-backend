@@ -84,21 +84,12 @@ impl DuoData {
         Self::msg("<global_secret>")
     }
     pub fn obscure(self) -> Self {
-        let mut host = self.host;
-        let mut ik = self.ik;
-        let mut sk = self.sk;
-
-        let digits = 4;
-        let replaced = "************";
-
-        host.replace_range(digits.., replaced);
-        ik.replace_range(digits.., replaced);
-        sk.replace_range(digits.., replaced);
-
+        // By characters: a byte range panics on short or non-ASCII values (L7).
+        let keep = |s: String| s.chars().take(4).chain("************".chars()).collect();
         Self {
-            host,
-            ik,
-            sk,
+            host: keep(self.host),
+            ik: keep(self.ik),
+            sk: keep(self.sk),
         }
     }
 }
@@ -233,6 +224,20 @@ pub fn validate_yubikey(token: &str, user_id: &UserId, keys: &Vec<String>, enabl
 mod tests {
     use super::*;
     use serde_json::{Value, from_value, to_value};
+
+    #[test]
+    fn duo_obscure_keeps_four_characters_of_any_value() {
+        let d = DuoData {
+            host: "api-1.duosecurity.com".into(),
+            ik: "ab".into(),
+            sk: "ééééé".into(),
+        }
+        .obscure();
+        assert_eq!(
+            (d.host.as_str(), d.ik.as_str(), d.sk.as_str()),
+            ("api-************", "ab************", "éééé************")
+        );
+    }
 
     fn token<T: Serialize>(claims: T) -> Value {
         to_value(TwoFactorClaims {

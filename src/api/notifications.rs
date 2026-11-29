@@ -14,7 +14,7 @@ use crate::{
     CONFIG, Error,
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
-        DbConn,
+        DbConn, DbPool,
         models::{AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId},
     },
 };
@@ -129,13 +129,14 @@ impl Drop for WSAnonymousEntryMapGuard {
 
 #[expect(tail_expr_drop_order)]
 #[get("/hub?<data..>")]
-async fn websockets_hub<'r>(
+async fn websockets_hub(
     ws: WebSocket,
     data: WsAccessToken,
     ip: ClientIp,
     header_token: WsAccessTokenHeader,
     conn: DbConn,
-) -> Result<rocket_ws::Stream!['r], Error> {
+    pool: &rocket::State<DbPool>,
+) -> Result<rocket_ws::Stream!['_], Error> {
     info!("Accepting Rocket WS connection from {}", ip.ip);
 
     let token = if let Some(token) = data.access_token {
@@ -172,6 +173,13 @@ async fn websockets_hub<'r>(
         }
         crate::tenancy::check_tenant_active(user_tid, &conn).await?;
     }
+    // Hosted sockets are re-checked on every ping (M6), so a lost kick cannot keep one open.
+    let recheck = match &user.tenant_id {
+        Some(tid) if CONFIG.is_multi_tenant() => {
+            Some((pool.inner().clone(), claims.sub.clone(), claims.sstamp.clone(), tid.clone(), claims.exp))
+        }
+        _ => None,
+    };
 
     let (mut rx, guard) = {
         let users = Arc::clone(&WS_USERS);
@@ -237,12 +245,34 @@ async fn websockets_hub<'r>(
                         if last_received.elapsed() > WS_CLIENT_TIMEOUT {
                             break;
                         }
+                        if let Some((pool, uid, stamp, tid, exp)) = &recheck
+                            && !hosted_session_valid(pool, uid, stamp, tid, *exp).await
+                        {
+                            break;
+                        }
                         yield Message::Ping(PING.to_vec());
                     }
                 }
             }
         }}
     })
+}
+
+/// The upgrade checks again: token unexpired, user enabled with the same stamp, tenant served.
+/// Fails closed; a client whose session is still good just reconnects.
+async fn hosted_session_valid(pool: &DbPool, user_id: &UserId, stamp: &str, tenant_id: &str, exp: i64) -> bool {
+    if Utc::now().timestamp() >= exp {
+        return false;
+    }
+    let Ok(conn) = pool.get().await else {
+        return false;
+    };
+    match User::find_by_uuid(user_id, &conn).await {
+        Some(u) if u.enabled && u.security_stamp == stamp && u.tenant_id.as_deref() == Some(tenant_id) => {
+            crate::tenancy::check_tenant_active(tenant_id, &conn).await.is_ok()
+        }
+        _ => false,
+    }
 }
 
 #[expect(tail_expr_drop_order)]
@@ -431,6 +461,11 @@ impl WebSocketUsers {
                 // Dropping `sender` immediately closes the client stream via rx.recv() == None
             }
         }
+    }
+
+    /// Closes every local socket without a logout: clients reconnect and are checked again.
+    pub fn drop_all_local(&self) {
+        self.map.clear();
     }
 
     pub fn kick_local_tenant(&self, tenant_id: &str) {

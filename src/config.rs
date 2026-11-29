@@ -1268,6 +1268,16 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
                 if cfg.push_enabled {
                     err!("`PUSH_ENABLED=false` is required when `TENANCY_MODE=multi`");
                 }
+                // The built-in icon fetcher is unauthenticated, with a local cache and cookie jar (M8).
+                if cfg.icon_service.trim().eq_ignore_ascii_case("internal") {
+                    err!("`ICON_SERVICE` must name an external icon service when `TENANCY_MODE=multi`");
+                }
+                // The web vault downloads attachments from the bucket itself (L4).
+                if cfg.web_vault_enabled
+                    && !connect_src_allows_bucket(&cfg.attachments_folder, &cfg.allowed_connect_src)
+                {
+                    err!("`ALLOWED_CONNECT_SRC` must list the attachments bucket's endpoint when `TENANCY_MODE=multi`");
+                }
                 // D17: no sharing on hosted at launch, and emergency access is sharing.
                 if cfg.tenancy_allow_emergency_access {
                     err!("`TENANCY_ALLOW_EMERGENCY_ACCESS=false` is required when `TENANCY_MODE=multi`");
@@ -2103,6 +2113,20 @@ handlebars::handlebars_helper!(vwver: | vw_version: String |
     semver::VersionReq::parse(&vw_version).expect("Invalid Vaultwarden version compare string").matches(&VW_VERSION)
 );
 
+/// Whether `connect_src` names the `endpoint=` of an `s3://` folder, or anything when it has none
+/// (the provider's default endpoint depends on the bucket and region).
+#[cfg(any(feature = "hosted", feature = "kye2e"))]
+fn connect_src_allows_bucket(folder: &str, connect_src: &str) -> bool {
+    let endpoint = Url::parse(folder.trim())
+        .ok()
+        .and_then(|u| u.query_pairs().find(|(k, _)| k == "endpoint").and_then(|(_, v)| Url::parse(&v).ok()));
+    let mut allowed = connect_src.split_whitespace().filter_map(|a| Url::parse(a).ok()).peekable();
+    match endpoint {
+        Some(e) => allowed.any(|a| a.origin() == e.origin()),
+        None => allowed.peek().is_some(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2137,6 +2161,8 @@ mod tests {
         cfg.tenancy_internal_listen = Some("10.0.0.5:8081".to_owned());
         cfg.email_change_allowed = false;
         cfg.domain = "https://vault.example.com".to_owned();
+        cfg.icon_service = "duckduckgo".to_owned();
+        cfg.allowed_connect_src = "https://kyvault-attachments.s3.eu-central-1.amazonaws.com".to_owned();
         cfg
     }
 
@@ -2252,7 +2278,7 @@ mod tests {
     #[cfg(all(postgresql, any(feature = "hosted", feature = "kye2e")))]
     #[test]
     fn multi_tenant_keeps_every_startup_check() {
-        let cases: [(&str, fn(&mut ConfigItems)); 22] = [
+        let cases: [(&str, fn(&mut ConfigItems)); 25] = [
             ("KY_CELLS", |c| c.ky_cells = String::new()),
             ("SSO_ONLY=true", |c| c.sso_only = false),
             ("https://", |c| c.sso_authority = "http://kyidentity.test".to_owned()),
@@ -2274,6 +2300,9 @@ mod tests {
             ("HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS=true", |c| c.http_request_block_non_global_ips = false),
             ("`https://` `DOMAIN`", |c| c.domain = "http://vault.example.com".to_owned()),
             ("TENANCY_ALLOW_EMERGENCY_ACCESS=false", |c| c.tenancy_allow_emergency_access = true),
+            ("ICON_SERVICE", |c| c.icon_service = "internal".to_owned()),
+            ("ALLOWED_CONNECT_SRC", |c| c.allowed_connect_src = String::new()),
+            ("ALLOWED_CONNECT_SRC", |c| c.attachments_folder = "s3://b/a?endpoint=https://s3.example.com".to_owned()),
             ("PUSH_ENABLED=false", |c| {
                 c.push_enabled = true;
                 c.push_installation_id = "installation-id".to_owned();

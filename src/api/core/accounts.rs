@@ -610,12 +610,16 @@ async fn get_public_keys(user_id: UserId, headers: Headers, conn: DbConn) -> Jso
         None => err_code!("User doesn't exist", Status::NotFound.code),
     };
 
-    if CONFIG.is_multi_tenant() {
-        crate::tenancy::ensure_same_tenant(
+    // Another tenant's user looks like a missing one (L5).
+    if CONFIG.is_multi_tenant()
+        && crate::tenancy::ensure_same_tenant(
             headers.user.tenant_id.as_deref(),
             user.tenant_id.as_deref(),
             "get_public_keys",
-        )?;
+        )
+        .is_err()
+    {
+        err_code!("User doesn't exist", Status::NotFound.code)
     }
 
     Ok(Json(json!({
@@ -1730,7 +1734,11 @@ async fn rotate_api_key(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
 }
 
 #[get("/devices/knowndevice")]
-async fn get_known_device(device: KnownDevice, conn: DbConn) -> JsonResult {
+async fn get_known_device(device: KnownDevice, ip: ClientIp, conn: DbConn) -> JsonResult {
+    // An unauthenticated lookup by email across every tenant (L5).
+    if CONFIG.is_multi_tenant() {
+        crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+    }
     let result = if let Some(user) = User::find_by_mail(&device.email, &conn).await {
         Device::find_by_uuid_and_user(&device.uuid, &user.uuid, &conn).await.is_some()
     } else {
@@ -1901,15 +1909,16 @@ async fn post_auth_request(
     let Some(user) = User::find_by_mail(&data.email, &conn).await else {
         err!("AuthRequest doesn't exist", "User not found")
     };
-    if CONFIG.is_multi_tenant() {
-        crate::tenancy::require_user_tenant_active(&user, &conn).await?;
-    }
 
     // Validate device uuid and type
     let device = match Device::find_by_uuid_and_user(&data.device_identifier, &user.uuid, &conn).await {
         Some(device) if device.atype == client_headers.device_type => device,
         _ => err!("AuthRequest doesn't exist", "Device verification failed"),
     };
+    // Only after the device check, so tenant state is no oracle for an email alone (L5).
+    if CONFIG.is_multi_tenant() {
+        crate::tenancy::require_user_tenant_active(&user, &conn).await?;
+    }
 
     let auth_request = AuthRequest::new(
         user.uuid.clone(),

@@ -200,6 +200,10 @@ mod multi_tenant_route_tests {
                 || path.contains("/collections")
                 || path.starts_with("/api/accounts/email")
                 || path.starts_with("/identity/accounts/register")
+                // KyIdentity erasure is the only account deletion (L6); no custom Duo host (L7).
+                || k == "DELETE /api/accounts"
+                || path.starts_with("/api/accounts/delete")
+                || path.ends_with("duo")
         };
         for k in &mounted {
             assert!(!refused(k), "{k} must not be mounted in multi-tenant mode");
