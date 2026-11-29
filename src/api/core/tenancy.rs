@@ -214,7 +214,7 @@ async fn delete_personal_recovery(headers: Headers, conn: DbConn) -> EmptyResult
 }
 
 /// The restricted account export (KyIdentity `export_only` claim, org `deletion_scheduled`).
-/// Only the caller's own personal items and folders, as stored ciphertext with the key material
+/// Only the caller's own personal items (trashed ones included) and folders, as stored ciphertext with the key material
 /// the user unlocks with their master password. No organisation data, and nothing in plaintext:
 /// the server holds none, so neither staff nor an organisation admin can export a vault.
 #[get("/tenancy/export")]
@@ -226,10 +226,9 @@ async fn get_restricted_export(headers: ExportHeaders, conn: DbConn) -> JsonResu
     } = headers.0;
     let sync_data = CipherSyncData::new(&user.uuid, CipherSyncType::User, &conn).await;
     let mut ciphers = Vec::new();
+    // Trashed items too, with their `deletedDate`: the purge after this export is final (DB-M4).
     for c in Cipher::find_owned_by_user(&user.uuid, &conn).await {
-        if c.deleted_at.is_none() {
-            ciphers.push(c.to_json(&host, &user.uuid, Some(&sync_data), CipherSyncType::User, &conn).await?);
-        }
+        ciphers.push(c.to_json(&host, &user.uuid, Some(&sync_data), CipherSyncType::User, &conn).await?);
     }
     let folders: Vec<Value> = Folder::find_by_user(&user.uuid, &conn).await.iter().map(Folder::to_json).collect();
 

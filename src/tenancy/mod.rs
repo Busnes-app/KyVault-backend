@@ -393,6 +393,26 @@ pub async fn check_cipher_quota(user: &User, additional_ciphers: i64, conn: &DbC
     Ok(())
 }
 
+/// Hosted caps on writes outside the storage budget (M2): encrypted folder names, folders per
+/// user and the equivalent-domain settings.
+pub const MAX_FOLDER_NAME_BYTES: usize = 4096;
+pub const MAX_FOLDERS_PER_USER: usize = 1000;
+pub const MAX_DOMAIN_SETTINGS_BYTES: usize = 64 * 1024;
+
+/// Multi mode: refuses a folder name over the cap, or `adding` folders beyond `existing`.
+pub fn check_folder_write<'a>(names: impl IntoIterator<Item = &'a str>, existing: usize, adding: usize) -> EmptyResult {
+    if !CONFIG.is_multi_tenant() {
+        return Ok(());
+    }
+    if names.into_iter().any(|n| n.len() > MAX_FOLDER_NAME_BYTES) {
+        err_code!(format!("A folder name is limited to {MAX_FOLDER_NAME_BYTES} bytes"), 400);
+    }
+    if adding > 0 && existing.saturating_add(adding) > MAX_FOLDERS_PER_USER {
+        err_code!(format!("An account is limited to {MAX_FOLDERS_PER_USER} folders"), 400);
+    }
+    Ok(())
+}
+
 /// Enforces batch import guardrails (P3) per single request.
 pub fn check_import_limits(cipher_count: usize, folder_count: usize) -> EmptyResult {
     if !CONFIG.is_multi_tenant() {

@@ -2,6 +2,7 @@ use rocket::serde::json::Json;
 use serde_json::Value;
 
 use crate::{
+    CONFIG,
     api::{EmptyResult, JsonResult, Notify, UpdateType},
     auth::Headers,
     db::{
@@ -47,6 +48,10 @@ pub struct FolderData {
 #[post("/folders", data = "<data>")]
 async fn post_folders(data: Json<FolderData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     let data: FolderData = data.into_inner();
+    if CONFIG.is_multi_tenant() {
+        let existing = Folder::find_by_user(&headers.user.uuid, &conn).await.len();
+        crate::tenancy::check_folder_write([data.name.as_str()], existing, 1)?;
+    }
 
     let mut folder = Folder::new(headers.user.uuid, data.name);
 
@@ -81,6 +86,7 @@ async fn put_folder(
         err!("Invalid folder", "Folder does not exist or belongs to another user")
     };
 
+    crate::tenancy::check_folder_write([data.name.as_str()], 0, 0)?;
     folder.name = data.name;
 
     folder.save(&conn).await?;

@@ -15,7 +15,7 @@ use crate::{
         DbConn,
         schema::{
             ciphers, ciphers_collections, collections, collections_groups, folders, folders_ciphers, groups,
-            groups_users, users_collections, users_organizations,
+            groups_users, organizations, users_collections, users_organizations,
         },
     },
     error::MapResult,
@@ -706,8 +706,18 @@ impl Cipher {
         // Check whether this cipher is directly owned by the user, or is in
         // a collection that the user has full access to. If so, there are no
         // access restrictions.
-        if self.is_owned_by_user(user_uuid)
-            || self.is_in_full_access_org(user_uuid, cipher_sync_data, conn).await
+        if self.is_owned_by_user(user_uuid) {
+            return Some((false, false, true));
+        }
+        // Multi mode: an organisation edge counts only inside the user's tenant (DB-M1). The
+        // sync data is built from the same tenant-scoped `find_by_user`.
+        if CONFIG.is_multi_tenant()
+            && cipher_sync_data.is_none()
+            && Self::find_by_user(user_uuid, false, &vec![self.uuid.clone()], conn).await.is_empty()
+        {
+            return None;
+        }
+        if self.is_in_full_access_org(user_uuid, cipher_sync_data, conn).await
             || self.is_in_full_access_group(user_uuid, cipher_sync_data, conn).await
         {
             return Some((false, false, true));
@@ -968,6 +978,13 @@ impl Cipher {
                     );
                 }
 
+                if CONFIG.is_multi_tenant() {
+                    query = query.filter(ciphers::tenant_id.eq(user_tenant!(user_uuid))).filter(
+                        ciphers::organization_uuid.is_null().or(ciphers::organization_uuid
+                            .eq_any(tenant_orgs!(user_uuid).select(organizations::uuid.nullable()))),
+                    );
+                }
+
                 // Only filter for one specific cipher
                 if !cipher_uuids.is_empty() {
                     query = query.filter(ciphers::uuid.eq_any(cipher_uuids));
@@ -1000,6 +1017,13 @@ impl Cipher {
                 if !visible_only {
                     query = query.or_filter(
                         users_organizations::atype.le(MembershipType::Admin as i32), // Org admin/owner
+                    );
+                }
+
+                if CONFIG.is_multi_tenant() {
+                    query = query.filter(ciphers::tenant_id.eq(user_tenant!(user_uuid))).filter(
+                        ciphers::organization_uuid.is_null().or(ciphers::organization_uuid
+                            .eq_any(tenant_orgs!(user_uuid).select(organizations::uuid.nullable()))),
                     );
                 }
 

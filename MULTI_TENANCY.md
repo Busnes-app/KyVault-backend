@@ -55,8 +55,13 @@ Two processes share one PostgreSQL database:
   email change (KyIdentity owns identity) and the registration routes. A test fails when a
   route is added or removed without updating the list, so upstream merges add no hosted
   surface until it is reviewed.
-- Sends are always off in multi-tenant mode. Emergency access is off unless
-  `TENANCY_ALLOW_EMERGENCY_ACCESS=true`.
+- Sends and emergency access are always off in multi-tenant mode (D17): startup refuses
+  `TENANCY_ALLOW_EMERGENCY_ACCESS=true`. Reinvite and accept also check that grantor and
+  grantee share a tenant.
+- **Reads are tenant-scoped.** In multi mode a cipher is visible only when its `tenant_id` is
+  the user's, and an organisation membership, collection or policy counts only when the
+  organisation is in the user's tenant. A cross-tenant row left by a misconfigured replica is
+  never returned by `/sync` or the cipher routes.
 - **Recovery Kit** (`/api/tenancy/recovery/personal`) stores only a client-wrapped user key.
   The user holds the recovery secret offline, so the server never sees plaintext. There is
   no server escrow and no organisation-admin escrow: an administrator cannot recover a
@@ -73,6 +78,7 @@ and `SSO_ONLY=true`, `SIGNUPS_ALLOWED=false`, an unset `ADMIN_TOKEN`, a PostgreS
 `TENANCY_INTERNAL_LISTEN`, `TENANCY_AUTHORITY_MAX_AGE_SECS` between 60 and 900, a
 `TENANCY_PG_NOTIFY_CHANNEL` of `[a-z0-9_]{1,63}`, an `https://` `DOMAIN`,
 `EMAIL_CHANGE_ALLOWED=false`, `SSO_DEBUG_TOKENS=false`, `PUSH_ENABLED=false`,
+`TENANCY_ALLOW_EMERGENCY_ACCESS=false`,
 `HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS=true`, an unset `SIGNUPS_DOMAINS_WHITELIST`,
 `IP_HEADER_TRUSTED_PROXIES` other than `all` or a `/0` range, and a pre-provisioned `rsa_key.pem`.
 Replicas must share that key. A replica never generates its own.
@@ -184,7 +190,7 @@ and `oidcverify` (RS256 back-channel logout).
 | `TENANCY_PG_NOTIFY_ENABLED` | `true` | Cross-replica disconnects |
 | `TENANCY_PG_NOTIFY_CHANNEL` | `kyvault_notify` | `[a-z0-9_]{1,63}` |
 | `TENANCY_MAX_IMPORT_CIPHERS` / `TENANCY_MAX_IMPORT_FOLDERS` | `5000` / `500` | Per import request |
-| `TENANCY_ALLOW_EMERGENCY_ACCESS` | `false` | |
+| `TENANCY_ALLOW_EMERGENCY_ACCESS` | `false` | Must stay `false` (D17). |
 | `TENANCY_MAX_CIPHERS_PER_TENANT` | `50000` | Default when the org's quotas set no `max_ciphers` |
 | `ATTACHMENTS_FOLDER` | — | An S3 root (below); credentials from the AWS chain |
 

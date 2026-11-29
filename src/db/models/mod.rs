@@ -1,3 +1,35 @@
+/// Multi mode (Daybreak DB-M1): `$user`'s tenant as a scalar subquery. Reads scope every
+/// organisation edge by it, so a cross-tenant membership or cipher row is never trusted.
+macro_rules! user_tenant {
+    ($user:expr) => {
+        crate::db::schema::users::table
+            .filter(crate::db::schema::users::uuid.eq($user))
+            .select(crate::db::schema::users::tenant_id)
+            .single_value()
+    };
+}
+
+/// Multi mode: the organisations in `$user`'s tenant. The caller adds the `select`.
+macro_rules! tenant_orgs {
+    ($user:expr) => {
+        crate::db::schema::organizations::table
+            .filter(crate::db::schema::organizations::tenant_id.eq(user_tenant!($user)))
+    };
+}
+
+/// Multi mode: keeps only rows whose organisation column `$org` is in `$user`'s tenant.
+/// Single mode runs the query unchanged.
+macro_rules! in_user_tenant {
+    ($query:expr, $org:expr, $user:expr) => {{
+        let query = $query.into_boxed();
+        if crate::CONFIG.is_multi_tenant() {
+            query.filter($org.eq_any(tenant_orgs!($user).select(crate::db::schema::organizations::uuid)))
+        } else {
+            query
+        }
+    }};
+}
+
 mod archive;
 mod attachment;
 mod auth_request;

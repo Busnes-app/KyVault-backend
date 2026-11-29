@@ -223,76 +223,85 @@ impl Collection {
     pub async fn find_by_user_uuid(user_uuid: UserId, conn: &DbConn) -> Vec<Self> {
         if CONFIG.org_groups_enabled() {
             conn.run(move |conn| {
-                collections::table
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(collections::uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        users_organizations::table.on(collections::org_uuid
-                            .eq(users_organizations::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
-                    )
-                    .left_join(
-                        groups::table.on(groups::uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                    )
-                    .left_join(
-                        collections_groups::table.on(collections_groups::groups_uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(collections_groups::collections_uuid.eq(collections::uuid))),
-                    )
-                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(
-                        users_collections::user_uuid
-                            .eq(user_uuid)
-                            .or(
-                                // Directly accessed collection
-                                users_organizations::access_all.eq(true), // access_all in Organization
-                            )
-                            .or(
-                                groups::access_all.eq(true), // access_all in groups
-                            )
-                            .or(
-                                // access via groups
-                                groups_users::users_organizations_uuid
-                                    .eq(users_organizations::uuid)
-                                    .and(collections_groups::collections_uuid.is_not_null()),
-                            ),
-                    )
-                    .select(collections::all_columns)
-                    .distinct()
-                    .load::<Self>(conn)
-                    .expect("Error loading collections")
+                in_user_tenant!(
+                    collections::table
+                        .left_join(
+                            users_collections::table.on(users_collections::collection_uuid
+                                .eq(collections::uuid)
+                                .and(users_collections::user_uuid.eq(user_uuid.clone()))),
+                        )
+                        .left_join(
+                            users_organizations::table.on(collections::org_uuid
+                                .eq(users_organizations::org_uuid)
+                                .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
+                        )
+                        .left_join(
+                            groups_users::table
+                                .on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
+                        )
+                        .left_join(
+                            groups::table.on(groups::uuid
+                                .eq(groups_users::groups_uuid)
+                                .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
+                        )
+                        .left_join(
+                            collections_groups::table.on(collections_groups::groups_uuid
+                                .eq(groups_users::groups_uuid)
+                                .and(collections_groups::collections_uuid.eq(collections::uuid))),
+                        )
+                        .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                        .filter(
+                            users_collections::user_uuid
+                                .eq(user_uuid.clone())
+                                .or(
+                                    // Directly accessed collection
+                                    users_organizations::access_all.eq(true), // access_all in Organization
+                                )
+                                .or(
+                                    groups::access_all.eq(true), // access_all in groups
+                                )
+                                .or(
+                                    // access via groups
+                                    groups_users::users_organizations_uuid
+                                        .eq(users_organizations::uuid)
+                                        .and(collections_groups::collections_uuid.is_not_null()),
+                                ),
+                        )
+                        .select(collections::all_columns)
+                        .distinct(),
+                    collections::org_uuid,
+                    &user_uuid
+                )
+                .load::<Self>(conn)
+                .expect("Error loading collections")
             })
             .await
         } else {
             conn.run(move |conn| {
-                collections::table
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(collections::uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        users_organizations::table.on(collections::org_uuid
-                            .eq(users_organizations::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(users_collections::user_uuid.eq(user_uuid).or(
-                        // Directly accessed collection
-                        users_organizations::access_all.eq(true), // access_all in Organization
-                    ))
-                    .select(collections::all_columns)
-                    .distinct()
-                    .load::<Self>(conn)
-                    .expect("Error loading collections")
+                in_user_tenant!(
+                    collections::table
+                        .left_join(
+                            users_collections::table.on(users_collections::collection_uuid
+                                .eq(collections::uuid)
+                                .and(users_collections::user_uuid.eq(user_uuid.clone()))),
+                        )
+                        .left_join(
+                            users_organizations::table.on(collections::org_uuid
+                                .eq(users_organizations::org_uuid)
+                                .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
+                        )
+                        .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                        .filter(users_collections::user_uuid.eq(user_uuid.clone()).or(
+                            // Directly accessed collection
+                            users_organizations::access_all.eq(true), // access_all in Organization
+                        ))
+                        .select(collections::all_columns)
+                        .distinct(),
+                    collections::org_uuid,
+                    &user_uuid
+                )
+                .load::<Self>(conn)
+                .expect("Error loading collections")
             })
             .await
         }

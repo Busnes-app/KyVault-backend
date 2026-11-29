@@ -244,6 +244,90 @@ func TestLiveHostedJourney(t *testing.T) {
 			VALUES ($1, now(), now(), NULL, $2, 2, '2.n|a|b', '{}', $3)`, orgItem, org, orgA)
 	})
 
+	t.Run("1b sync ignores edges into another tenant", func(t *testing.T) {
+		// A replica that ran misconfigured left alice (orgA) a membership in an orgB organisation,
+		// with a collection, a policy and two items: one of orgB's, and one stamped with orgA.
+		const foreign, theirs, stamped, coll = "0b000000-0000-4000-8000-0000000000b9",
+			"c0b90000-0000-4000-8000-0000000000b9", "c0b90000-0000-4000-8000-0000000000ba", "c1b90000-0000-4000-8000-0000000000b9"
+		e.exec(t, `INSERT INTO organizations (uuid, name, billing_email, tenant_id) VALUES ($1, 'theirs', 'b@e2e.test', $2)`, foreign, orgB)
+		e.exec(t, `INSERT INTO users_organizations (uuid, user_uuid, org_uuid, access_all, akey, status, atype)
+			VALUES (gen_random_uuid()::text, $1, $2, TRUE, 'envelope', 2, 0)`, alice.uuid, foreign)
+		for _, c := range []struct{ id, tenant string }{{theirs, orgB}, {stamped, orgA}} {
+			e.exec(t, `INSERT INTO ciphers (uuid, created_at, updated_at, user_uuid, organization_uuid, atype, name, data, tenant_id)
+				VALUES ($1, now(), now(), NULL, $2, 2, '2.n|a|b', '{}', $3)`, c.id, foreign, c.tenant)
+		}
+		e.exec(t, `INSERT INTO collections (uuid, org_uuid, name) VALUES ($1, $2, '2.c|a|b')`, coll, foreign)
+		e.exec(t, `INSERT INTO users_collections (user_uuid, collection_uuid, read_only, hide_passwords, manage)
+			VALUES ($1, $2, FALSE, FALSE, TRUE)`, alice.uuid, coll)
+		e.exec(t, `INSERT INTO org_policies (uuid, org_uuid, atype, enabled, data, revision_date)
+			VALUES (gen_random_uuid()::text, $1, 1, TRUE, '{}', now())`, foreign)
+		defer func() {
+			for _, q := range []string{"DELETE FROM org_policies WHERE org_uuid = $1", "DELETE FROM users_collections WHERE collection_uuid IN (SELECT uuid FROM collections WHERE org_uuid = $1)",
+				"DELETE FROM collections WHERE org_uuid = $1", "DELETE FROM ciphers WHERE organization_uuid = $1",
+				"DELETE FROM users_organizations WHERE org_uuid = $1", "DELETE FROM organizations WHERE uuid = $1"} {
+				e.exec(t, q, foreign)
+			}
+		}()
+
+		tok := signedIn(t, e.ssoSignIn(t, r1, alice.claims(), alice.device())).AccessToken
+		r := call(t, "GET", r2+"/api/sync", bearer(tok), nil)
+		got := items(t, r, alice.userKey)
+		if _, ok := got[orgItem]; !ok || len(got) != 2 {
+			t.Fatalf("alice's sync should hold her item and her own org's item %s: %v", orgItem, got)
+		}
+		var v struct {
+			Profile struct {
+				Organizations []struct {
+					ID string `json:"id"`
+				} `json:"organizations"`
+			} `json:"profile"`
+			Collections []struct {
+				ID string `json:"id"`
+			} `json:"collections"`
+			Policies []struct {
+				OrganizationID string `json:"organizationId"`
+			} `json:"policies"`
+		}
+		r.json(t, &v)
+		if len(v.Profile.Organizations) != 1 || len(v.Collections) != 0 || len(v.Policies) != 0 {
+			t.Fatalf("sync shows another tenant's organisation material: %s", r.body)
+		}
+		for _, id := range []string{theirs, stamped} {
+			if r := call(t, "GET", r1+"/api/ciphers/"+id, bearer(tok), nil); r.code == 200 {
+				t.Fatalf("read item %s through a cross-tenant membership: %s", id, r.body)
+			}
+		}
+	})
+
+	t.Run("1c folders and settings are capped", func(t *testing.T) {
+		tok := signedIn(t, e.ssoSignIn(t, r1, carol.claims(), carol.device())).AccessToken
+		folder := func(name string) resp {
+			body, _ := json.Marshal(map[string]string{"name": name})
+			return call(t, "POST", r1+"/api/folders", bearer(tok), body)
+		}
+		if r := folder(strings.Repeat("a", 4097)); r.code != 400 {
+			t.Fatalf("4097-byte folder name: want 400, got %d", r.code)
+		}
+		e.exec(t, `INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name)
+			SELECT gen_random_uuid()::text, now(), now(), $1, '2.f|a|b' FROM generate_series(1, 999)`, carol.uuid)
+		defer e.exec(t, "DELETE FROM folders WHERE user_uuid = $1", carol.uuid)
+		if r := folder(strings.Repeat("a", 4096)); r.code != 200 {
+			t.Fatalf("folder 1000: %d %s", r.code, r.body)
+		}
+		if r := folder("2.f|a|b"); r.code != 400 {
+			t.Fatalf("folder 1001: want 400, got %d", r.code)
+		}
+		imp, _ := json.Marshal(map[string]any{"ciphers": []any{}, "folderRelationships": []any{},
+			"folders": []map[string]string{{"name": "2.f|a|b"}}})
+		if r := call(t, "POST", r1+"/api/ciphers/import", bearer(tok), imp); r.code != 400 {
+			t.Fatalf("import past the folder cap: want 400, got %d %s", r.code, r.body)
+		}
+		big, _ := json.Marshal(map[string]any{"equivalentDomains": [][]string{{strings.Repeat("a", 65536)}}})
+		if r := call(t, "POST", r1+"/api/settings/domains", bearer(tok), big); r.code != 400 {
+			t.Fatalf("64 KiB of domain settings: want 400, got %d", r.code)
+		}
+	})
+
 	t.Run("2 Personal Recovery Kit recovers the vault key", func(t *testing.T) {
 		for _, m := range []*member{alice, bob} {
 			tok := signedIn(t, e.ssoSignIn(t, r1, m.claims(), m.device()))
@@ -315,6 +399,11 @@ func TestLiveHostedJourney(t *testing.T) {
 			t.Fatalf("single-tenant export route: want 404, got %d", r.code)
 		}
 		aliceOld := signedIn(t, e.ssoSignIn(t, r1, alice.claims(), alice.device())).AccessToken
+		// An item in the trash is still the member's, and the purge after the export is final.
+		trashed := alice.addItem(t, r1, aliceOld, "trashed secret")
+		if r := call(t, "PUT", r1+"/api/ciphers/"+trashed+"/delete", bearer(aliceOld), nil); r.code != 200 {
+			t.Fatalf("move to trash: %d %s", r.code, r.body)
+		}
 		if r := e.ssoSignIn(t, r1, export(alice), alice.device()); r.code != 403 {
 			t.Fatalf("export-only sign-in while orgA is active: want 403, got %d %s", r.code, r.body)
 		}
@@ -347,9 +436,22 @@ func TestLiveHostedJourney(t *testing.T) {
 			t.Fatalf("export-only sign-in returned a refresh token: %s", r.body)
 		}
 		key := alice.unlock(t, tok)
-		got := items(t, call(t, "GET", r1+"/api/tenancy/export", bearer(tok.AccessToken), nil), key)
-		if len(got) != 1 || got[ids[alice.sub]] != alice.email+" secret" {
+		exported := call(t, "GET", r1+"/api/tenancy/export", bearer(tok.AccessToken), nil)
+		got := items(t, exported, key)
+		if len(got) != 2 || got[ids[alice.sub]] != alice.email+" secret" || got[trashed] != "trashed secret" {
 			t.Fatalf("alice's export (owner of an org holding %s, carol's item %s): %v", orgItem, ids[carol.sub], got)
+		}
+		var dates struct {
+			Ciphers []struct {
+				ID          string  `json:"id"`
+				DeletedDate *string `json:"deletedDate"`
+			} `json:"ciphers"`
+		}
+		exported.json(t, &dates)
+		for _, c := range dates.Ciphers {
+			if (c.ID == trashed) != (c.DeletedDate != nil) {
+				t.Fatalf("export item %s: deletedDate %v", c.ID, c.DeletedDate)
+			}
 		}
 		carolTok := signedIn(t, e.ssoSignIn(t, r1, export(carol), carol.device())).AccessToken
 		if got := items(t, call(t, "GET", r2+"/api/tenancy/export", bearer(carolTok), nil), carol.userKey); len(got) != 1 || got[ids[carol.sub]] != carol.email+" secret" {
