@@ -113,6 +113,28 @@ type kitPayload struct {
 	} `json:"kdfParams"`
 	WrappedUserKey    string  `json:"wrappedUserKey"`
 	WrappedPrivateKey *string `json:"wrappedPrivateKey,omitempty"`
+	RecoveryAuth      string  `json:"recoveryAuth,omitempty"`
+	// The current master password hash, required when saving a recoveryAuth.
+	MasterPasswordHash string `json:"masterPasswordHash,omitempty"`
+}
+
+// kitAuth is the proof of holding the kit that resets a forgotten master password. It comes
+// from the same secret and salt as the wrapping key, under its own HKDF info.
+func kitAuth(secret, salt []byte) string {
+	k, err := hkdf.Key(sha256.New, secret, salt, "KyVault personal recovery auth v1", 32)
+	if err != nil {
+		panic(err)
+	}
+	return std.EncodeToString(k)
+}
+
+// kitSecretBytes parses the kit's dashed hex form.
+func kitSecretBytes(secret string) ([]byte, error) {
+	raw, err := hex.DecodeString(strings.ReplaceAll(secret, "-", ""))
+	if err != nil || len(raw) != 32 {
+		return nil, errors.New("bad secret")
+	}
+	return raw, nil
 }
 
 func kitAEAD(secret, salt []byte) cipher.AEAD {
@@ -149,6 +171,7 @@ func newKit(userKey, privateKey []byte, tenant, user string) (string, kitPayload
 	p.WrappedUserKey = wrap(userKey, "userKey")
 	pk := wrap(privateKey, "privateKey")
 	p.WrappedPrivateKey = &pk
+	p.RecoveryAuth = kitAuth(secret, salt)
 	h := hex.EncodeToString(secret)
 	var groups []string
 	for i := 0; i < len(h); i += 8 {
@@ -163,9 +186,9 @@ func openKit(p kitPayload, secret, tenant, user string) (userKey, privateKey []b
 	if p.Version != 1 || kp.Name != "HKDF" || kp.Hash != "SHA-256" || kp.Info != kitInfo || kp.Cipher != "AES-256-GCM" {
 		return nil, nil, errors.New("unsupported kit")
 	}
-	raw, err := hex.DecodeString(strings.ReplaceAll(secret, "-", ""))
-	if err != nil || len(raw) != 32 {
-		return nil, nil, errors.New("bad secret")
+	raw, err := kitSecretBytes(secret)
+	if err != nil {
+		return nil, nil, err
 	}
 	salt, err := std.DecodeString(kp.Salt)
 	if err != nil || len(salt) != 32 {
@@ -231,6 +254,18 @@ func TestRecoveryKitOpensWebClientKit(t *testing.T) {
 	must(t, err)
 	if !bytes.Equal(uk, uk2) || !bytes.Equal(pk, pk2) {
 		t.Fatal("round trip changed the keys")
+	}
+}
+
+// TestKitAuthVector pins the reset proof; KyVault-web's personal-recovery-crypto spec checks
+// the same value for the same secret and salt (testdata/recovery-kit-web-v1.json).
+func TestKitAuthVector(t *testing.T) {
+	secret, err := kitSecretBytes("480da005-80b958af-428a4206-c5228cd0-92b235dc-232d159f-b9d1895c-c9962663")
+	must(t, err)
+	salt, err := std.DecodeString("TIUBBqpMHsVm17PxEbEysKylisfER5iyGONCIvf4+fo=")
+	must(t, err)
+	if got := kitAuth(secret, salt); got != "NDI8xMn9zgODPPBMeiSPK8soKFi8SNM+EbtlDgCLB2s=" {
+		t.Fatalf("kitAuth: %s", got)
 	}
 }
 

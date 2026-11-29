@@ -354,6 +354,7 @@ table! {
         created_at -> Timestamp,
         updated_at -> Timestamp,
         revoked_at -> Nullable<Timestamp>,
+        recovery_auth_hash -> Nullable<Text>,
     }
 }
 

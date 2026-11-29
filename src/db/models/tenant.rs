@@ -122,6 +122,8 @@ pub struct TenantRecoveryBundle {
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     pub revoked_at: Option<NaiveDateTime>,
+    /// SHA-256 (hex) of the kit's recovery proof. `None` for kits that cannot reset a password.
+    pub recovery_auth_hash: Option<String>,
 }
 
 impl Tenant {
@@ -1597,6 +1599,7 @@ impl TenantRecoveryBundle {
             created_at: now,
             updated_at: now,
             revoked_at: None,
+            recovery_auth_hash: None,
         }
     }
 
