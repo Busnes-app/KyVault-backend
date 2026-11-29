@@ -64,7 +64,7 @@ const (
 	bucket        = "kyvault"
 	s3Access      = "e2eaccesskey"
 	s3Secret      = "e2esecretkey0123456789"
-	internalToken = "e2e-internal-secret-0123456789abcdef"
+	internalToken = "e2e-internal-secret-3f9c2a7e5b1d4086c8e2f0a9b7d3c5e1a4f6b8d0c2e9f7a5b3"
 	webhookSecret = "e2e-webhook-secret-0123456789abcdef"
 	clientID      = "kyvault"
 	clientSecret  = "kyvault-client-secret"
@@ -80,8 +80,13 @@ const (
 )
 
 var (
-	r1     = "http://127.0.0.1:" + r1Port
-	r2     = "http://127.0.0.1:" + r2Port
+	r1 = "http://127.0.0.1:" + r1Port
+	r2 = "http://127.0.0.1:" + r2Port
+	// Each multi replica serves the management API only on its private listener.
+	internalPorts = map[string]string{r1Port: "58091", r2Port: "58092"}
+	internalBase  = map[string]string{
+		r1: "http://127.0.0.1:" + internalPorts[r1Port], r2: "http://127.0.0.1:" + internalPorts[r2Port],
+	}
 	single = "http://127.0.0.1:" + singlePort
 	worker = "http://127.0.0.1:" + workerPort
 )
@@ -171,6 +176,9 @@ func internal(t *testing.T, base, method, path string, body any) resp {
 	var raw []byte
 	if body != nil {
 		raw, _ = json.Marshal(body)
+	}
+	if b, ok := internalBase[base]; ok {
+		base = b
 	}
 	return call(t, method, base+"/internal/tenancy/v1/"+path, hdr, raw)
 }
@@ -726,11 +734,12 @@ func replicaEnv(port string) []string {
 		"TENANCY_MODE=multi",
 		"KY_CELLS=" + servedCells,
 		"TENANCY_INTERNAL_API_SECRET=" + internalToken,
+		"TENANCY_INTERNAL_LISTEN=127.0.0.1:" + internalPorts[port],
 		"TENANCY_PG_NOTIFY_ENABLED=true",
 		"SSO_ENABLED=true", "SSO_ONLY=true", "SSO_AUTHORITY=" + issuer,
 		"SSO_CLIENT_ID=" + clientID, "SSO_CLIENT_SECRET=" + clientSecret,
 		"SSO_AUTH_ONLY_NOT_SESSION=true", "SSL_CERT_FILE=/data/ca.pem",
-		"SIGNUPS_ALLOWED=false",
+		"SIGNUPS_ALLOWED=false", "EMAIL_CHANGE_ALLOWED=false",
 		"DOMAIN=" + domain,
 		"AWS_EC2_METADATA_DISABLED=true",
 		"ROCKET_ADDRESS=127.0.0.1", "ROCKET_PORT=" + port,
@@ -895,7 +904,7 @@ func (e *env) startWorker(t *testing.T, fromZero bool) {
 		"WORKER_LISTEN_ADDR=127.0.0.1:" + workerPort,
 		"DATABASE_URL=" + pgURL,
 		"KY_CELLS=" + servedCells,
-		"VAULT_INTERNAL_API_URL=" + r1,
+		"VAULT_INTERNAL_API_URL=" + internalBase[r1],
 		"TENANCY_INTERNAL_API_SECRET=" + internalToken,
 		"SSO_AUTHORITY=" + issuer, "SSO_CLIENT_ID=" + clientID, "SSO_CLIENT_SECRET=" + clientSecret,
 		"KYIDENTITY_BASE_URL=" + kyidURL, "OIDC_JWKS_URL=" + kyidURL + "/.well-known/jwks.json",

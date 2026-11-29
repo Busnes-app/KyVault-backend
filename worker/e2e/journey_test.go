@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -363,7 +364,9 @@ func TestLiveHostedJourney(t *testing.T) {
 			{"GET", "/api/tenancy/recovery/personal"}, {"DELETE", "/api/tenancy/recovery/personal"},
 			{"GET", "/api/organizations/0a000000-0000-4000-8000-0000000000a9/export"},
 		} {
-			if r := call(t, c.method, r1+c.path, bearer(tok.AccessToken), item); r.code != 403 {
+			// Organisation routes are not mounted in multi mode at all (404).
+			if r := call(t, c.method, r1+c.path, bearer(tok.AccessToken), item); r.code != 403 &&
+				!(strings.HasPrefix(c.path, "/api/organizations/") && r.code == 404) {
 				t.Fatalf("export session on %s %s: want 403, got %d %s", c.method, c.path, r.code, r.body)
 			}
 		}

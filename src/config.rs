@@ -879,6 +879,8 @@ make_config! {
         ky_cells:                       String, false,  def,    String::new();
         /// Internal management API secret |> Pre-provisioned shared secret (>= 32 chars) authenticating kyvault-worker calls to /internal/tenancy/v1/* (required when TENANCY_MODE=multi)
         tenancy_internal_api_secret:    Pass,   false,  option;
+        /// Internal management API listener |> A loopback or private IP literal and port (e.g. 10.0.0.5:8081) serving /internal/tenancy/v1/* (required when TENANCY_MODE=multi). Never the public port
+        tenancy_internal_listen:        String, false,  option;
         /// Authority freshness cap in seconds |> Bounded between 60 and 900 seconds (15 min cap)
         tenancy_authority_max_age_secs: i64,    false,  def,    900;
         /// Allow emergency access in multi-tenant mode |> Disabled by default to prevent cross-tenant grants
@@ -1226,14 +1228,45 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
                         "S3 `ATTACHMENTS_FOLDER` (s3://...) is required when `TENANCY_MODE=multi` (no hosted disk fallback)"
                     );
                 }
-                if cfg.tenancy_internal_api_secret.as_deref().map_or(0, |s| s.trim().len()) < 32 {
-                    err!("`TENANCY_INTERNAL_API_SECRET` (>= 32 chars) is required when `TENANCY_MODE=multi`");
+                if !cfg.tenancy_internal_api_secret.as_deref().is_some_and(crate::tenancy::is_strong_internal_secret) {
+                    err!(
+                        "`TENANCY_INTERNAL_API_SECRET` (>= 64 random characters, e.g. `openssl rand -hex 32`) is required when `TENANCY_MODE=multi`"
+                    );
+                }
+                if cfg.tenancy_internal_listen.as_deref().and_then(crate::tenancy::parse_internal_listen).is_none() {
+                    err!(
+                        "`TENANCY_INTERNAL_LISTEN` (a loopback or private IP literal and port, e.g. 10.0.0.5:8081) is required when `TENANCY_MODE=multi`"
+                    );
                 }
                 if !(60..=900).contains(&cfg.tenancy_authority_max_age_secs) {
                     err!("`TENANCY_AUTHORITY_MAX_AGE_SECS` must be between 60 and 900 seconds");
                 }
                 if !crate::tenancy::pubsub::is_safe_pg_ident(&cfg.tenancy_pg_notify_channel) {
                     err!("`TENANCY_PG_NOTIFY_CHANNEL` must be 1-63 characters of [a-z0-9_]");
+                }
+                // KyIdentity owns identity, and these settings are unsafe on a shared install.
+                if cfg.email_change_allowed {
+                    err!("`EMAIL_CHANGE_ALLOWED=false` is required when `TENANCY_MODE=multi`");
+                }
+                if !cfg.signups_domains_whitelist.trim().is_empty() {
+                    err!("`SIGNUPS_DOMAINS_WHITELIST` must be unset when `TENANCY_MODE=multi`");
+                }
+                if cfg.sso_debug_tokens {
+                    err!("`SSO_DEBUG_TOKENS=false` is required when `TENANCY_MODE=multi`");
+                }
+                if trusted_proxies.eq_ignore_ascii_case("all")
+                    || trusted_proxies.split(',').any(|e| e.trim().ends_with("/0"))
+                {
+                    err!("`IP_HEADER_TRUSTED_PROXIES` must name the proxies when `TENANCY_MODE=multi`");
+                }
+                if !cfg.http_request_block_non_global_ips {
+                    err!("`HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS=true` is required when `TENANCY_MODE=multi`");
+                }
+                if !cfg.domain.trim().to_ascii_lowercase().starts_with("https://") {
+                    err!("An `https://` `DOMAIN` is required when `TENANCY_MODE=multi`");
+                }
+                if cfg.push_enabled {
+                    err!("`PUSH_ENABLED=false` is required when `TENANCY_MODE=multi`");
                 }
             }
         }
@@ -2095,7 +2128,11 @@ mod tests {
         cfg.disable_admin_token = false;
         cfg.database_url = "postgresql://kyvault:pw@127.0.0.1:5432/kyvault".to_owned();
         cfg.attachments_folder = "s3://kyvault-attachments".to_owned();
-        cfg.tenancy_internal_api_secret = Some("0123456789abcdef0123456789abcdef".to_owned());
+        cfg.tenancy_internal_api_secret =
+            Some("3f9c2a7e5b1d4086c8e2f0a9b7d3c5e1a4f6b8d0c2e9f7a5b3d1c8e6f4a2b0d9".to_owned());
+        cfg.tenancy_internal_listen = Some("10.0.0.5:8081".to_owned());
+        cfg.email_change_allowed = false;
+        cfg.domain = "https://vault.example.com".to_owned();
         cfg
     }
 
@@ -2211,7 +2248,7 @@ mod tests {
     #[cfg(all(postgresql, any(feature = "hosted", feature = "kye2e")))]
     #[test]
     fn multi_tenant_keeps_every_startup_check() {
-        let cases: [(&str, fn(&mut ConfigItems)); 9] = [
+        let cases: [(&str, fn(&mut ConfigItems)); 21] = [
             ("KY_CELLS", |c| c.ky_cells = String::new()),
             ("SSO_ONLY=true", |c| c.sso_only = false),
             ("https://", |c| c.sso_authority = "http://kyidentity.test".to_owned()),
@@ -2219,8 +2256,24 @@ mod tests {
             ("PostgreSQL", |c| c.database_url = "mysql://kyvault:pw@127.0.0.1/kyvault".to_owned()),
             ("S3", |c| c.attachments_folder = "data/attachments".to_owned()),
             ("TENANCY_INTERNAL_API_SECRET", |c| c.tenancy_internal_api_secret = Some("short".to_owned())),
+            ("TENANCY_INTERNAL_API_SECRET", |c| c.tenancy_internal_api_secret = Some("a".repeat(64))),
+            ("TENANCY_INTERNAL_API_SECRET", |c| c.tenancy_internal_api_secret = Some("0123456789abcdef".repeat(2))),
+            ("TENANCY_INTERNAL_LISTEN", |c| c.tenancy_internal_listen = None),
+            ("TENANCY_INTERNAL_LISTEN", |c| c.tenancy_internal_listen = Some("0.0.0.0:8081".to_owned())),
             ("TENANCY_AUTHORITY_MAX_AGE_SECS", |c| c.tenancy_authority_max_age_secs = 901),
             ("TENANCY_PG_NOTIFY_CHANNEL", |c| c.tenancy_pg_notify_channel = "Bad-Channel".to_owned()),
+            ("EMAIL_CHANGE_ALLOWED=false", |c| c.email_change_allowed = true),
+            ("SIGNUPS_DOMAINS_WHITELIST", |c| c.signups_domains_whitelist = "example.com".to_owned()),
+            ("SSO_DEBUG_TOKENS=false", |c| c.sso_debug_tokens = true),
+            ("IP_HEADER_TRUSTED_PROXIES", |c| c.ip_header_trusted_proxies = "all".to_owned()),
+            ("IP_HEADER_TRUSTED_PROXIES", |c| c.ip_header_trusted_proxies = "10.0.0.1,0.0.0.0/0".to_owned()),
+            ("HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS=true", |c| c.http_request_block_non_global_ips = false),
+            ("`https://` `DOMAIN`", |c| c.domain = "http://vault.example.com".to_owned()),
+            ("PUSH_ENABLED=false", |c| {
+                c.push_enabled = true;
+                c.push_installation_id = "installation-id".to_owned();
+                c.push_installation_key = "installation-key".to_owned();
+            }),
         ];
         for (want, break_it) in cases {
             let mut cfg = valid_multi_tenant_config();

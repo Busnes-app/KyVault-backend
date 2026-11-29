@@ -42,6 +42,19 @@ use crate::{
     },
 };
 
+/// Multi-tenant mode mounts only the `/api` and `/identity` routes listed in
+/// `multi_tenant_routes.txt`: no organisations, sharing or email change on hosted, and
+/// routes added by upstream merges stay off until someone reviews and lists them.
+const MULTI_TENANT_ROUTES: &str = include_str!("multi_tenant_routes.txt");
+
+fn route_key(prefix: &str, route: &rocket::Route) -> String {
+    format!("{} {prefix}{}", route.method, route.uri.path())
+}
+
+pub fn multi_tenant_routes(prefix: &str, routes: Vec<rocket::Route>) -> Vec<rocket::Route> {
+    routes.into_iter().filter(|r| MULTI_TENANT_ROUTES.lines().any(|l| l == route_key(prefix, r))).collect()
+}
+
 // Type aliases for API methods results
 pub type ApiResult<T> = Result<T, crate::error::Error>;
 pub type JsonResult = ApiResult<Json<Value>>;
@@ -142,5 +155,62 @@ async fn identity_master_password_policy(user: &User, conn: &DbConn) -> Value {
                 .collect(),
         ),
         policy => policy,
+    }
+}
+
+#[cfg(test)]
+mod multi_tenant_route_tests {
+    use super::*;
+
+    fn all_keys() -> Vec<String> {
+        let mut keys: Vec<String> = core_routes().iter().map(|r| route_key("/api", r)).collect();
+        keys.extend(identity_routes().iter().map(|r| route_key("/identity", r)));
+        keys
+    }
+
+    #[test]
+    fn every_listed_route_exists_once() {
+        let keys = all_keys();
+        let mut seen = std::collections::HashSet::new();
+        for line in MULTI_TENANT_ROUTES.lines() {
+            assert!(keys.contains(&line.to_owned()), "stale multi-tenant route: {line}");
+            assert!(seen.insert(line), "duplicate multi-tenant route: {line}");
+        }
+    }
+
+    #[test]
+    fn organisations_sharing_and_email_change_are_not_mounted() {
+        let mounted: Vec<String> = multi_tenant_routes("/api", core_routes())
+            .iter()
+            .map(|r| route_key("/api", r))
+            .chain(multi_tenant_routes("/identity", identity_routes()).iter().map(|r| route_key("/identity", r)))
+            .collect();
+        let refused = |k: &str| {
+            let path = k.split_once(' ').unwrap().1;
+            path.starts_with("/api/organizations")
+                || path.starts_with("/api/public/")
+                || path.starts_with("/api/plans")
+                || path.starts_with("/api/ciphers/organization-details")
+                || path.starts_with("/api/ciphers/import-organization")
+                || path.starts_with("/api/ciphers/bulk-collections")
+                || path.starts_with("/api/ciphers/admin")
+                || path == "/api/ciphers/create"
+                || path.ends_with("/share")
+                || path.ends_with("admin")
+                || path.contains("/collections")
+                || path.starts_with("/api/accounts/email")
+                || path.starts_with("/identity/accounts/register")
+        };
+        for k in &mounted {
+            assert!(!refused(k), "{k} must not be mounted in multi-tenant mode");
+        }
+        // The personal vault, SSO sign-in and the tenancy routes stay.
+        for k in ["GET /api/sync", "POST /api/ciphers", "POST /identity/connect/token", "GET /api/tenancy/export"] {
+            assert!(mounted.iter().any(|m| m == k), "{k} must stay mounted");
+        }
+        // Everything not refused above is listed, so the filter is the only change.
+        for k in all_keys() {
+            assert_eq!(mounted.contains(&k), !refused(&k), "unexpected allowlist entry state for {k}");
+        }
     }
 }

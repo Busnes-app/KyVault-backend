@@ -567,6 +567,32 @@ mod migration_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tenant_rows_are_detected_for_the_single_mode_guard() {
+        use super::{DbConnInner, DbConnManager, DbPool};
+        use crate::db::models::Tenant;
+
+        let pool = DbPool {
+            pool: Some(
+                super::Pool::builder().max_size(1).build(DbConnManager::new("sqlite://:memory:?mode=memory")).unwrap(),
+            ),
+            semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let conn = pool.get().await.unwrap();
+        conn.run(|conn| {
+            let sqlite = match conn {
+                DbConnInner::Sqlite(sqlite) => sqlite,
+                #[cfg(any(mysql, postgresql))]
+                _ => unreachable!("expected SQLite"),
+            };
+            sqlite.run_pending_migrations(super::sqlite_migrations::MIGRATIONS).unwrap();
+        })
+        .await;
+        assert!(!Tenant::any_exist(&conn).await.unwrap());
+        Tenant::new("org-a".into(), "eu-west-1".into()).save(&conn).await.unwrap();
+        assert!(Tenant::any_exist(&conn).await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_attachment_rotation_rolls_back_cipher_and_earlier_attachment() {
         use super::{DbConnInner, DbConnManager, DbPool, schema::attachments};
         use crate::db::models::{Attachment, AttachmentId, Cipher, User};

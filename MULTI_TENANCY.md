@@ -3,7 +3,9 @@
 `Busnes-app/KyVault-backend` is an AGPL-3.0-only fork of Vaultwarden that serves many
 KyIdentity organisations from one shared install. With `TENANCY_MODE=single` (the default)
 it is plain Vaultwarden: no tenancy table is consulted and `/internal/tenancy/v1/*` answers
-`404`.
+`404`. The `hosted` build refuses to start in single mode, so a missing `TENANCY_MODE` stops
+it instead of running plain Vaultwarden on the shared database. Every build refuses single
+mode on a database whose `tenants` table has rows.
 
 Two processes share one PostgreSQL database:
 
@@ -47,6 +49,12 @@ Two processes share one PostgreSQL database:
     other org is refused on every way in with `403` (or `503` when authority is stale).
 - Object storage keys are cell-scoped: `cells/<cell>/tenants/<tenant_id>/attachments/<cipher>/<id>`
   and `cells/<cell>/tenants/<tenant_id>/sends/<send>/<id>`.
+- **Mounted routes.** Multi-tenant mode mounts only the `/api` and `/identity` routes listed in
+  `src/api/multi_tenant_routes.txt`; everything else answers `404`. Left out at launch (owner
+  decision D17): every organisation, collection, sharing, admin-cipher and public-API route,
+  email change (KyIdentity owns identity) and the registration routes. A test fails when a
+  route is added or removed without updating the list, so upstream merges add no hosted
+  surface until it is reviewed.
 - Sends are always off in multi-tenant mode. Emergency access is off unless
   `TENANCY_ALLOW_EMERGENCY_ACCESS=true`.
 - **Recovery Kit** (`/api/tenancy/recovery/personal`) stores only a client-wrapped user key.
@@ -61,8 +69,12 @@ which also needs an `SSO_AUTHORITY` host ending with `.test`. Public builds enab
 and refuse `TENANCY_MODE=multi` outright. Also an `https://` `SSO_AUTHORITY`, `KY_CELLS` (1–32 unique valid cell slugs `[a-z][a-z0-9-]{0,30}[a-z0-9]`), `SSO_ENABLED=true`
 and `SSO_ONLY=true`, `SIGNUPS_ALLOWED=false`, an unset `ADMIN_TOKEN`, a PostgreSQL
 `DATABASE_URL`, an `s3://` `ATTACHMENTS_FOLDER`, `TENANCY_INTERNAL_API_SECRET` of at least
-32 characters, `TENANCY_AUTHORITY_MAX_AGE_SECS` between 60 and 900, a
-`TENANCY_PG_NOTIFY_CHANNEL` of `[a-z0-9_]{1,63}`, and a pre-provisioned `rsa_key.pem`.
+64 characters with at least 10 distinct ones (`openssl rand -hex 32`), a private
+`TENANCY_INTERNAL_LISTEN`, `TENANCY_AUTHORITY_MAX_AGE_SECS` between 60 and 900, a
+`TENANCY_PG_NOTIFY_CHANNEL` of `[a-z0-9_]{1,63}`, an `https://` `DOMAIN`,
+`EMAIL_CHANGE_ALLOWED=false`, `SSO_DEBUG_TOKENS=false`, `PUSH_ENABLED=false`,
+`HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS=true`, an unset `SIGNUPS_DOMAINS_WHITELIST`,
+`IP_HEADER_TRUSTED_PROXIES` other than `all` or a `/0` range, and a pre-provisioned `rsa_key.pem`.
 Replicas must share that key. A replica never generates its own.
 
 ### Cross-replica disconnects
@@ -75,11 +87,17 @@ NOTIFY only makes it immediate for open sockets.
 
 ## Private management API: `/internal/tenancy/v1/*`
 
+In multi mode it is served only on its own listener, `TENANCY_INTERNAL_LISTEN`: a loopback
+or private IP literal and port (`10.0.0.5:8081`, `[fd00::5]:8081`; never `0.0.0.0`, `::` or a
+public address), on a port other than `ROCKET_PORT`. It speaks plain HTTP, whatever
+`ROCKET_TLS` says for the public listener. The public listener answers `404` for the
+path. Point the worker's `VAULT_INTERNAL_API_URL` at it, and let only the worker reach it.
+
 Mounted at a fixed path (not under `DOMAIN`'s base path). Each call needs
 `Authorization: Bearer $TENANCY_INTERNAL_API_SECRET`: a missing or wrong secret gets `401`,
-and an unset or short one gets `503`. Calls naming an org outside `KY_CELLS` get `403` (C5).
-**Never route this path through the public proxy.** Expose it only on the private network
-the worker uses.
+and an unset or weak one gets `503`. After 10 failed checks in a minute a peer address gets
+`429` before its secret is compared, until the minute is over. Calls naming an org outside
+`KY_CELLS` get `403` (C5).
 
 | Route | Does |
 | --- | --- |
@@ -157,9 +175,11 @@ and `oidcverify` (RS256 back-channel logout).
 
 | Variable | Default | |
 | --- | --- | --- |
-| `TENANCY_MODE` | `single` | `multi` enables everything above |
+| `TENANCY_MODE` | `single` | `multi` enables everything above. The `hosted` build refuses anything else |
+| `EMAIL_CHANGE_ALLOWED` | `true` | Must be `false` in multi mode |
 | `KY_CELLS` | — | Comma-separated list of 1–32 cell slugs this deployment serves (e.g. `eu-west-1,eu-west-2`); orgs homed elsewhere are refused with `403` (C5) |
-| `TENANCY_INTERNAL_API_SECRET` | — | ≥ 32 chars, shared with the worker |
+| `TENANCY_INTERNAL_API_SECRET` | — | ≥ 64 chars, at least 10 distinct (`openssl rand -hex 32`), shared with the worker |
+| `TENANCY_INTERNAL_LISTEN` | — | Private `ip:port` for `/internal/tenancy/v1/*`, not `ROCKET_PORT` |
 | `TENANCY_AUTHORITY_MAX_AGE_SECS` | `900` | 60–900 |
 | `TENANCY_PG_NOTIFY_ENABLED` | `true` | Cross-replica disconnects |
 | `TENANCY_PG_NOTIFY_CHANNEL` | `kyvault_notify` | `[a-z0-9_]{1,63}` |
@@ -177,7 +197,7 @@ Plus the Vaultwarden SSO settings (`SSO_ENABLED`, `SSO_ONLY`, `SSO_AUTHORITY`,
 | --- | --- | --- |
 | `DATABASE_URL` | required | The vault's PostgreSQL (worker tables only) |
 | `KY_CELLS` | required | Comma-separated list of 1–32 cell slugs; must match the vault replicas' `KY_CELLS` |
-| `VAULT_INTERNAL_API_URL` | required | A replica's private base URL. `https` anywhere, plain `http` only to loopback, private or single-label hosts. |
+| `VAULT_INTERNAL_API_URL` | required | A replica's `TENANCY_INTERNAL_LISTEN` base URL. `https` anywhere, plain `http` only to loopback, private or single-label hosts. |
 | `TENANCY_INTERNAL_API_SECRET` | required | Same as the replicas |
 | `SSO_AUTHORITY` | required | OIDC issuer; also the KyIdentity base URL |
 | `KYIDENTITY_BASE_URL` | `SSO_AUTHORITY` | Override for `/api/suite/*` |

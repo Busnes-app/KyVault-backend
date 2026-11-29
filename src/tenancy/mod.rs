@@ -17,6 +17,27 @@ use crate::{
 /// Maximum number of cells one app deployment may serve (tenancy design C2 / 32-cell cap).
 pub const MAX_SERVED_CELLS: usize = 32;
 
+/// The management API secret: at least 64 characters and not a short repeated pattern.
+pub fn is_strong_internal_secret(secret: &str) -> bool {
+    let secret = secret.trim();
+    secret.len() >= 64 && secret.chars().collect::<BTreeSet<_>>().len() >= 10
+}
+
+/// `TENANCY_INTERNAL_LISTEN`: an `ip:port` on a loopback or private address, never a
+/// wildcard or public one.
+pub fn parse_internal_listen(raw: &str) -> Option<std::net::SocketAddr> {
+    use std::net::IpAddr;
+    let addr: std::net::SocketAddr = raw.trim().parse().ok()?;
+    let private = match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_loopback() || ip.is_private() || (a == 100 && (b & 0xc0) == 64)
+        }
+        IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+    };
+    (private && addr.port() != 0).then_some(addr)
+}
+
 /// Validates a cell / home_region slug (`^[a-z][a-z0-9-]{1,31}$`).
 pub fn is_valid_cell_slug(slug: &str) -> bool {
     let bytes = slug.as_bytes();
@@ -394,6 +415,44 @@ mod tests {
     use crate::db::models::{
         Attachment, AttachmentId, CipherId, Send as SendModel, SendType, TENANT_STATUS_ACTIVE, Tenant,
     };
+
+    #[test]
+    fn internal_listen_is_private_only() {
+        for ok in [
+            "127.0.0.1:8081",
+            "10.0.0.5:8081",
+            "172.16.1.2:8081",
+            "192.168.1.2:8081",
+            "100.64.0.9:8081",
+            "[::1]:8081",
+            "[fd00::5]:8081",
+            "[::ffff:10.0.0.5]:8081",
+        ] {
+            assert!(parse_internal_listen(ok).is_some(), "{ok} must be accepted");
+        }
+        for bad in [
+            "0.0.0.0:8081",
+            "[::]:8081",
+            "8.8.8.8:8081",
+            "172.32.0.1:8081",
+            "[2001:db8::1]:8081",
+            "[::ffff:8.8.8.8]:8081",
+            "10.0.0.5:0",
+            "10.0.0.5",
+            "vault.internal:8081",
+            "",
+        ] {
+            assert!(parse_internal_listen(bad).is_none(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn internal_secret_strength() {
+        assert!(is_strong_internal_secret("3f9c2a7e5b1d4086c8e2f0a9b7d3c5e1a4f6b8d0c2e9f7a5b3d1c8e6f4a2b0d9"));
+        assert!(!is_strong_internal_secret(&"a".repeat(200)));
+        assert!(!is_strong_internal_secret(&"ab".repeat(40)));
+        assert!(!is_strong_internal_secret("3f9c2a7e5b1d4086c8e2f0a9b7d3c5e1"));
+    }
 
     #[test]
     fn canonical_oidc_identifier_formatting() {

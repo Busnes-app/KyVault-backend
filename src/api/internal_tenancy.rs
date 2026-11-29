@@ -3,6 +3,13 @@
 //! Only exists in multi-tenant mode and only for the pre-provisioned bearer secret. Never route
 //! it through the public proxy. Business logic lives in `crate::tenancy::ops`.
 
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
 use chrono::Utc;
 use rocket::{
     Request, Route,
@@ -17,12 +24,27 @@ use crate::{
     crypto::ct_eq,
     db::DbConn,
     tenancy::{
+        is_strong_internal_secret,
         ops::{self, Kicks},
         pubsub,
     },
 };
 
-const MIN_SECRET_LEN: usize = 32;
+/// Failed bearer checks allowed per peer address and window, before the secret is compared.
+const MAX_FAILURES: u32 = 10;
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+static FAILURES: LazyLock<Mutex<HashMap<IpAddr, (Instant, u32)>>> = LazyLock::new(Mutex::default);
+
+fn too_many_failures(ip: IpAddr) -> bool {
+    FAILURES.lock().unwrap().get(&ip).is_some_and(|(start, n)| start.elapsed() < FAILURE_WINDOW && *n >= MAX_FAILURES)
+}
+
+fn record_failure(ip: IpAddr) {
+    let mut failures = FAILURES.lock().unwrap();
+    failures.retain(|_, (start, _)| start.elapsed() < FAILURE_WINDOW);
+    let entry = failures.entry(ip).or_insert((Instant::now(), 0));
+    entry.1 += 1;
+}
 
 pub fn routes() -> Vec<Route> {
     routes![
@@ -47,7 +69,7 @@ fn authorize(multi_tenant: bool, secret: Option<&str>, authorization: Option<&st
     if !multi_tenant {
         return Err(Status::NotFound);
     }
-    let secret = secret.map(str::trim).filter(|s| s.len() >= MIN_SECRET_LEN).ok_or(Status::ServiceUnavailable)?;
+    let secret = secret.map(str::trim).filter(|s| is_strong_internal_secret(s)).ok_or(Status::ServiceUnavailable)?;
     let token = authorization.and_then(|h| h.strip_prefix("Bearer ")).ok_or(Status::Unauthorized)?;
     if ct_eq(token.trim(), secret) {
         Ok(())
@@ -61,10 +83,20 @@ impl<'r> FromRequest<'r> for InternalTenancyAuth {
     type Error = ();
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        // The private listener has no proxy in front, so the socket peer is the caller.
+        let ip = request.remote().map_or(IpAddr::from([0, 0, 0, 0]), |r| r.ip());
+        if too_many_failures(ip) {
+            return Outcome::Error((Status::TooManyRequests, ()));
+        }
         let secret = CONFIG.tenancy_internal_api_secret();
         match authorize(CONFIG.is_multi_tenant(), secret.as_deref(), request.headers().get_one("Authorization")) {
             Ok(()) => Outcome::Success(Self),
-            Err(status) => Outcome::Error((status, ())),
+            Err(status) => {
+                if status == Status::Unauthorized {
+                    record_failure(ip);
+                }
+                Outcome::Error((status, ()))
+            }
         }
     }
 }
@@ -206,7 +238,24 @@ async fn storage_repair_seq(
 mod tests {
     use super::*;
 
-    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+    const SECRET: &str = "3f9c2a7e5b1d4086c8e2f0a9b7d3c5e1a4f6b8d0c2e9f7a5b3d1c8e6f4a2b0d9";
+
+    #[test]
+    fn failures_are_limited_per_peer() {
+        let (ip, other) = (IpAddr::from([198, 51, 100, 7]), IpAddr::from([198, 51, 100, 8]));
+        for _ in 0..MAX_FAILURES {
+            assert!(!too_many_failures(ip));
+            record_failure(ip);
+        }
+        assert!(too_many_failures(ip));
+        assert!(!too_many_failures(other));
+    }
+
+    #[test]
+    fn weak_secret_is_unavailable() {
+        let weak = "a".repeat(64);
+        assert_eq!(authorize(true, Some(&weak), Some(&format!("Bearer {weak}"))), Err(Status::ServiceUnavailable));
+    }
 
     #[test]
     fn single_tenant_hides_routes() {

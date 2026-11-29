@@ -10,7 +10,10 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -211,6 +214,49 @@ func TestLivePostgres(t *testing.T) {
 		}
 	})
 
+	t.Run("1b hosted surface", func(t *testing.T) {
+		// Multi mode mounts no organisation, sharing, email-change or registration route:
+		// unmounted answers 404 before auth; a mounted route answers 401.
+		for _, base := range []string{r1, r2} {
+			for _, c := range []struct{ method, path string }{
+				{"POST", "/api/accounts/email-token"},
+				{"POST", "/api/accounts/email"},
+				{"POST", "/api/organizations"},
+				{"GET", "/api/organizations/" + orgA + "/users"},
+				{"PUT", "/api/ciphers/" + orgA + "/share"},
+				{"POST", "/identity/accounts/register/send-verification-email"},
+			} {
+				if r := call(t, c.method, base+c.path, nil, []byte("{}")); r.code != 404 {
+					t.Fatalf("%s %s%s: want 404, got %d", c.method, base, c.path, r.code)
+				}
+			}
+			if r := call(t, "POST", base+"/api/ciphers", nil, []byte("{}")); r.code != 401 {
+				t.Fatalf("%s personal cipher route: want 401, got %d", base, r.code)
+			}
+		}
+		if r := call(t, "POST", single+"/api/accounts/email-token", nil, []byte("{}")); r.code != 401 {
+			t.Fatalf("single-tenant email change: want 401, got %d", r.code)
+		}
+	})
+
+	t.Run("1c single mode refuses a tenant database", func(t *testing.T) {
+		name := "kyvault-e2e-single-on-pg"
+		startReplica(t, name, t.TempDir(), []string{
+			"DATA_FOLDER=/data", "DATABASE_URL=postgresql://vault:vaultpw@127.0.0.1:" + pgPort + "/vault",
+			"ROCKET_ADDRESS=127.0.0.1", "ROCKET_PORT=58086", "WEB_VAULT_ENABLED=false", "DOMAIN=http://127.0.0.1:58086",
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "docker", "wait", name).Output()
+		if err != nil || strings.TrimSpace(string(out)) == "0" {
+			dockerLogs(t, name)
+			t.Fatalf("single mode on a tenant database must exit non-zero: %q %v", out, err)
+		}
+		if logs, _ := exec.Command("docker", "logs", name).CombinedOutput(); !strings.Contains(string(logs), "This database holds tenants") {
+			t.Fatalf("single mode exited for another reason:\n%s", logs)
+		}
+	})
+
 	t.Run("2 bearer guard over HTTP", func(t *testing.T) {
 		for _, base := range []string{r1, r2} {
 			for _, h := range []map[string]string{
@@ -219,18 +265,58 @@ func TestLivePostgres(t *testing.T) {
 				{"Authorization": "Bearer " + internalToken + "x"},
 				{"Authorization": "Basic " + internalToken},
 			} {
-				if r := call(t, "GET", base+"/internal/tenancy/v1/health", h, nil); r.code != 401 {
+				if r := call(t, "GET", internalBase[base]+"/internal/tenancy/v1/health", h, nil); r.code != 401 {
 					t.Fatalf("%s health with %v: want 401, got %d", base, h, r.code)
 				}
 			}
 			body := []byte(`{"orgs":[{"id":"dddddddd-0000-4000-8000-000000000004","status":"active","enabled":true,"home_region":"eu-west-1"}]}`)
-			if r := call(t, "POST", base+"/internal/tenancy/v1/orgs/reconcile",
+			if r := call(t, "POST", internalBase[base]+"/internal/tenancy/v1/orgs/reconcile",
 				map[string]string{"Authorization": "Bearer nope", "Content-Type": "application/json"}, body); r.code != 401 {
 				t.Fatalf("unauthenticated reconcile: %d", r.code)
 			}
 		}
 		if _, ok := e.tenant(t, "dddddddd-0000-4000-8000-000000000004"); ok {
 			t.Fatal("unauthenticated reconcile created a tenant")
+		}
+
+	})
+
+	t.Run("2b management API only on the private listener", func(t *testing.T) {
+		// The public listener does not serve the management API, even with the right secret.
+		good := map[string]string{"Authorization": "Bearer " + internalToken}
+		for _, base := range []string{r1, r2} {
+			if r := call(t, "GET", base+"/internal/tenancy/v1/health", good, nil); r.code != 404 {
+				t.Fatalf("%s public management API: want 404, got %d", base, r.code)
+			}
+		}
+
+	})
+
+	t.Run("2c failure limit per peer", func(t *testing.T) {
+		// After 10 failures a peer is refused before the secret is compared; other peers are not.
+		peer := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+			DialContext: (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)}}).DialContext,
+		}}
+		peerGet := func(token string) int {
+			req, _ := http.NewRequest("GET", internalBase[r2]+"/internal/tenancy/v1/health", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			res, err := peer.Do(req)
+			if err != nil {
+				t.Fatalf("peer request: %v", err)
+			}
+			res.Body.Close()
+			return res.StatusCode
+		}
+		for i := 0; i < 10; i++ {
+			if code := peerGet("wrong-" + internalToken); code != 401 {
+				t.Fatalf("failure %d: want 401, got %d", i+1, code)
+			}
+		}
+		if code := peerGet(internalToken); code != 429 {
+			t.Fatalf("limited peer with the right secret: want 429, got %d", code)
+		}
+		if r := internal(t, r2, "GET", "health", nil); r.code != 200 {
+			t.Fatalf("worker address after another peer's failures: want 200, got %d", r.code)
 		}
 	})
 
@@ -466,11 +552,11 @@ func TestLivePostgres(t *testing.T) {
 		}
 		// A create whose name fits the grant but whose payload does not leaves no cipher behind.
 		left := g.Ceiling - e.committed(t, orgA) - e.mustTenant(t, orgA).Reserved
-		big, _ := json.Marshal(map[string]any{"collectionIds": []string{}, "cipher": map[string]any{
+		big, _ := json.Marshal(map[string]any{
 			"type": 1, "name": "2.refused|a|b", "encryptedFor": a2.uuid,
 			"login": map[string]any{"password": strings.Repeat("p", int(left)+1)},
-		}})
-		if r := call(t, "POST", r2+"/api/ciphers/create", bearer(tokA2), big); r.code == 200 ||
+		})
+		if r := call(t, "POST", r2+"/api/ciphers", bearer(tokA2), big); r.code == 200 ||
 			!strings.Contains(string(r.body), "quota exceeded") {
 			t.Fatalf("oversized create: %d %s", r.code, r.body)
 		}
@@ -650,49 +736,27 @@ func TestLivePostgres(t *testing.T) {
 		if n := e.num(t, "SELECT count(*) FROM folders WHERE name = '2.over-f|a|b'"); n != 0 {
 			t.Errorf("refused import left %d folder rows", n)
 		}
+		// Organisation import and sharing are not mounted on hosted (owner decision D17): they
+		// are refused (the import path falls through to the cipher-by-id route) and write nothing.
+		// Restore their grant and atomicity tests with the routes.
 		orgItem := item("2.over-org|a|b", int(room))
 		orgItem["organizationId"] = orgOA
-		overOrg, _ := json.Marshal(map[string]any{
-			"collections":             []map[string]any{{"name": "2.over-col|a|b"}},
-			"collectionRelationships": []map[string]any{{"key": 0, "value": 0}},
-			"ciphers":                 []map[string]any{orgItem},
-		})
-		if r := call(t, "POST", r1+"/api/ciphers/import-organization?organizationId="+orgOA, bearer(tokImp), overOrg); r.code == 200 ||
-			!strings.Contains(string(r.body), "quota exceeded") {
-			t.Fatalf("org import over the grant: %d %s", r.code, r.body)
-		}
-		if n := e.num(t, "SELECT count(*) FROM collections WHERE name = '2.over-col|a|b'"); n != 0 {
-			t.Errorf("refused org import left %d collection rows", n)
-		}
-
-		// (h) A share whose collection link fails after validation (the collection deleted meanwhile,
-		// simulated by a trigger) keeps the cipher personal: transfer and links are one transaction.
-		const shareCol = "c01a0000-0000-4000-8000-0000000000c1"
-		e.exec(t, `INSERT INTO collections (uuid, org_uuid, name) VALUES ($1, $2, '2.col|a|b')`, shareCol, orgOA)
-		e.exec(t, `CREATE FUNCTION e2e_refuse_link() RETURNS trigger LANGUAGE plpgsql AS
-			$$ BEGIN RAISE EXCEPTION 'e2e: collection deleted meanwhile'; END $$`)
-		e.exec(t, `CREATE TRIGGER e2e_refuse_link BEFORE INSERT ON ciphers_collections FOR EACH ROW
-			EXECUTE FUNCTION e2e_refuse_link()`)
+		overOrg, _ := json.Marshal(map[string]any{"ciphers": []map[string]any{orgItem}})
 		shareID := e.str(t, "SELECT uuid FROM ciphers WHERE name = '2.import-0|a|b'")
-		share, _ := json.Marshal(map[string]any{"collectionIds": []string{shareCol}, "cipher": map[string]any{
-			"type": 1, "name": "2.import-0|a|b", "encryptedFor": a2.uuid, "organizationId": orgOA,
-			"login": map[string]any{"password": "pppppppp"},
-		}})
-		if r := call(t, "PUT", r1+"/api/ciphers/"+shareID+"/share", bearer(tokImp), share); r.code == 200 {
-			t.Fatalf("share with a failing collection link succeeded: %s", r.body)
+		share, _ := json.Marshal(map[string]any{"collectionIds": []string{}, "cipher": orgItem})
+		for _, c := range []struct {
+			method, path string
+			body         []byte
+		}{
+			{"POST", "/api/ciphers/import-organization?organizationId=" + orgOA, overOrg},
+			{"PUT", "/api/ciphers/" + shareID + "/share", share},
+		} {
+			if r := call(t, c.method, r1+c.path, bearer(tokImp), c.body); r.code < 400 || r.code >= 500 {
+				t.Fatalf("%s %s on hosted: want a refusal, got %d %s", c.method, c.path, r.code, r.body)
+			}
 		}
-		e.exec(t, "DROP TRIGGER e2e_refuse_link ON ciphers_collections")
-		e.exec(t, "DROP FUNCTION e2e_refuse_link()")
-		if n := e.num(t, "SELECT count(*) FROM ciphers WHERE uuid = $1 AND organization_uuid IS NULL AND user_uuid = $2",
-			shareID, a2.uuid); n != 1 {
-			t.Fatal("a failed share transferred the cipher to the organization")
-		}
-		if r := call(t, "PUT", r1+"/api/ciphers/"+shareID+"/share", bearer(tokImp), share); r.code != 200 {
-			t.Fatalf("share: %d %s", r.code, r.body)
-		}
-		if n := e.num(t, `SELECT count(*) FROM ciphers c JOIN ciphers_collections cc ON cc.cipher_uuid = c.uuid
-			WHERE c.uuid = $1 AND c.organization_uuid = $2 AND cc.collection_uuid = $3`, shareID, orgOA, shareCol); n != 1 {
-			t.Fatal("share did not move the cipher into the collection")
+		if n := e.num(t, "SELECT count(*) FROM ciphers WHERE name = '2.over-org|a|b' OR (uuid = $1 AND organization_uuid IS NOT NULL)", shareID); n != 0 {
+			t.Fatalf("organisation routes wrote %d ciphers", n)
 		}
 	})
 
@@ -841,7 +905,7 @@ func TestLivePostgres(t *testing.T) {
 		hdr := map[string]string{"Authorization": "Bearer " + internalToken, "Content-Type": "application/json"}
 		done := make(chan resp, 1)
 		go func() {
-			r, err := callErr("POST", r1+"/internal/tenancy/v1/users/erase", hdr, body)
+			r, err := callErr("POST", internalBase[r1]+"/internal/tenancy/v1/users/erase", hdr, body)
 			if err != nil {
 				r = resp{0, []byte(err.Error())}
 			}

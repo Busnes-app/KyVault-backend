@@ -78,6 +78,13 @@ async fn main() -> Result<(), Error> {
     launch_info();
 
     let level = init_logging()?;
+    // The hosted image shares one database across orgs: a missing TENANCY_MODE must stop it,
+    // not run plain Vaultwarden.
+    #[cfg(feature = "hosted")]
+    if !CONFIG.is_multi_tenant() {
+        error!("The hosted build only runs with `TENANCY_MODE=multi`. Refusing to start.");
+        exit(1);
+    }
 
     check_data_folder().await;
     auth::initialize_keys().await.unwrap_or_else(|e| {
@@ -89,6 +96,7 @@ async fn main() -> Result<(), Error> {
     create_dir(&CONFIG.tmp_folder(), "tmp folder");
 
     let pool = create_db_pool().await;
+    refuse_single_on_tenant_db(&pool).await;
     tenancy::pubsub::start_pg_notify_loop();
     schedule_jobs(pool.clone());
     db::models::TwoFactor::migrate_u2f_to_webauthn(&pool.get().await.unwrap()).await.unwrap();
@@ -659,6 +667,24 @@ async fn create_db_pool() -> db::DbPool {
     }
 }
 
+/// Single mode skips every tenant check, so it must never run on a multi-tenant database.
+async fn refuse_single_on_tenant_db(pool: &db::DbPool) {
+    if CONFIG.is_multi_tenant() {
+        return;
+    }
+    match db::models::Tenant::any_exist(&pool.get().await.unwrap()).await {
+        Ok(false) => {}
+        Ok(true) => {
+            error!("This database holds tenants: set `TENANCY_MODE=multi`. Single-tenant mode refuses to start.");
+            exit(1);
+        }
+        Err(e) => {
+            error!("Could not check the tenants table: {e:?}");
+            exit(1);
+        }
+    }
+}
+
 async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error> {
     let basepath = &CONFIG.domain_path();
 
@@ -678,20 +704,29 @@ async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error>
 
     // If adding more paths here, consider also adding them to
     // crate::utils::LOGGED_ROUTES to make sure they appear in the log
-    let mut builder = rocket::custom(config)
+    let (mut core, mut identity) = (api::core_routes(), api::identity_routes());
+    if CONFIG.is_multi_tenant() {
+        core = api::multi_tenant_routes("/api", core);
+        identity = api::multi_tenant_routes("/identity", identity);
+    }
+    let mut builder = rocket::custom(config.clone())
         .mount([basepath, "/"].concat(), api::web_routes())
-        .mount([basepath, "/api"].concat(), api::core_routes())
+        .mount([basepath, "/api"].concat(), core)
         .mount([basepath, "/events"].concat(), api::core_events_routes())
-        .mount([basepath, "/identity"].concat(), api::identity_routes())
+        .mount([basepath, "/identity"].concat(), identity)
         .mount([basepath, "/icons"].concat(), api::icons_routes())
         .mount([basepath, "/notifications"].concat(), api::notifications_routes())
-        // Private worker API: fixed path, not under DOMAIN's base path; 404 unless multi-tenant.
-        .mount("/internal/tenancy/v1", api::internal_tenancy_routes())
         .register([basepath, "/"].concat(), api::web_catchers())
         .register([basepath, "/api"].concat(), api::core_catchers());
 
-    if !CONFIG.is_multi_tenant() {
+    // The private worker API sits at a fixed path, not under DOMAIN's base path. In multi mode
+    // it is served only on TENANCY_INTERNAL_LISTEN; in single mode it answers 404.
+    let mut internal = None;
+    if CONFIG.is_multi_tenant() {
+        internal = Some(internal_rocket(&config, pool.clone()).await?);
+    } else {
         builder = builder
+            .mount("/internal/tenancy/v1", api::internal_tenancy_routes())
             .mount([basepath, "/admin"].concat(), api::admin_routes())
             .register([basepath, "/admin"].concat(), api::admin_catchers());
     }
@@ -707,6 +742,20 @@ async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error>
         .await?;
 
     CONFIG.set_rocket_shutdown_handle(instance.shutdown());
+
+    if let Some(internal) = internal {
+        let (stop_internal, public_stopping) = (internal.shutdown(), instance.shutdown());
+        tokio::spawn(async move {
+            if let Err(e) = internal.launch().await {
+                error!("The private management listener failed: {e}");
+                exit(1);
+            }
+        });
+        tokio::spawn(async move {
+            public_stopping.await;
+            stop_internal.notify();
+        });
+    }
 
     spawn_shutdown_signal_handler();
 
@@ -734,6 +783,41 @@ async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error>
 
     info!("Vaultwarden process exited!");
     Ok(())
+}
+
+/// The public config on the private address, in plain HTTP: ROCKET_TLS (and its mTLS)
+/// belongs to the public listener.
+fn internal_config(public: &rocket::Config, addr: std::net::SocketAddr) -> rocket::Config {
+    let mut config = public.clone();
+    config.address = addr.ip();
+    config.port = addr.port();
+    config.tls = None;
+    config
+}
+
+#[cfg(test)]
+#[test]
+fn internal_listener_drops_public_tls() {
+    let mut public = rocket::Config::default();
+    public.tls = Some(rocket::config::TlsConfig::from_paths("cert.pem", "key.pem"));
+    let config = internal_config(&public, "10.0.0.5:8081".parse().unwrap());
+    assert!(config.tls.is_none());
+    assert_eq!((config.address.to_string(), config.port), ("10.0.0.5".to_owned(), 8081));
+}
+
+/// The private management listener (`TENANCY_INTERNAL_LISTEN`), on its own port.
+async fn internal_rocket(public: &rocket::Config, pool: db::DbPool) -> Result<rocket::Rocket<rocket::Ignite>, Error> {
+    let Some(addr) = CONFIG.tenancy_internal_listen().as_deref().and_then(tenancy::parse_internal_listen) else {
+        err!("`TENANCY_INTERNAL_LISTEN` is required when `TENANCY_MODE=multi`");
+    };
+    if addr.port() == public.port {
+        err!("`TENANCY_INTERNAL_LISTEN` must use its own port, not the public `ROCKET_PORT`");
+    }
+    Ok(rocket::custom(internal_config(public, addr))
+        .mount("/internal/tenancy/v1", api::internal_tenancy_routes())
+        .manage(pool)
+        .ignite()
+        .await?)
 }
 
 #[cfg(unix)]
