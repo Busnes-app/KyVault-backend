@@ -214,7 +214,7 @@ func TestLivePostgres(t *testing.T) {
 		}
 	})
 
-	t.Run("1b hosted surface and single mode on a tenant database", func(t *testing.T) {
+	t.Run("1b hosted surface", func(t *testing.T) {
 		// Multi mode mounts no organisation, sharing, email-change or registration route:
 		// unmounted answers 404 before auth; a mounted route answers 401.
 		for _, base := range []string{r1, r2} {
@@ -238,8 +238,9 @@ func TestLivePostgres(t *testing.T) {
 		if r := call(t, "POST", single+"/api/accounts/email-token", nil, []byte("{}")); r.code != 401 {
 			t.Fatalf("single-tenant email change: want 401, got %d", r.code)
 		}
+	})
 
-		// Single mode refuses a database that holds tenants.
+	t.Run("1c single mode refuses a tenant database", func(t *testing.T) {
 		name := "kyvault-e2e-single-on-pg"
 		startReplica(t, name, t.TempDir(), []string{
 			"DATA_FOLDER=/data", "DATABASE_URL=postgresql://vault:vaultpw@127.0.0.1:" + pgPort + "/vault",
@@ -279,6 +280,9 @@ func TestLivePostgres(t *testing.T) {
 			t.Fatal("unauthenticated reconcile created a tenant")
 		}
 
+	})
+
+	t.Run("2b management API only on the private listener", func(t *testing.T) {
 		// The public listener does not serve the management API, even with the right secret.
 		good := map[string]string{"Authorization": "Bearer " + internalToken}
 		for _, base := range []string{r1, r2} {
@@ -287,6 +291,9 @@ func TestLivePostgres(t *testing.T) {
 			}
 		}
 
+	})
+
+	t.Run("2c failure limit per peer", func(t *testing.T) {
 		// After 10 failures a peer is refused before the secret is compared; other peers are not.
 		peer := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 			DialContext: (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)}}).DialContext,
