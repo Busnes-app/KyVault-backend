@@ -58,8 +58,8 @@ struct PersonalRecoveryPayload {
     /// Base64 of 32 bytes the client derives from the kit secret (HKDF info
     /// `KyVault personal recovery auth v1`). Only its hash is stored.
     recovery_auth: Option<String>,
-    /// The current master password hash. Required with `recovery_auth`: a session alone must not
-    /// enrol a credential that can reset the master password.
+    /// The current master password hash, always required: a session alone must not replace the
+    /// kit or enrol a credential that can reset the master password.
     master_password_hash: Option<String>,
 }
 
@@ -189,10 +189,9 @@ async fn put_personal_recovery(data: Json<PersonalRecoveryPayload>, headers: Hea
         data.recovery_key_hint.as_deref(),
     )?;
 
-    if data.recovery_auth.is_some()
-        && !data.master_password_hash.as_deref().is_some_and(|h| headers.user.check_valid_password(h))
-    {
-        err_code!("Confirm your master password to save a kit that can reset it", 403);
+    // A session alone must not replace the kit, or install one that can reset the password.
+    if !data.master_password_hash.as_deref().is_some_and(|h| headers.user.check_valid_password(h)) {
+        err_code!("Confirm your master password to save a recovery kit", 403);
     }
     let auth_hash = match data.recovery_auth.as_deref().map(recovery_auth_hash) {
         None => None,
@@ -233,10 +232,19 @@ async fn get_personal_recovery(headers: Headers, conn: DbConn) -> JsonResult {
     Ok(Json(bundle_to_json(&bundle)))
 }
 
-/// Revokes the authenticated user's Personal Recovery Kit bundle.
-#[delete("/tenancy/recovery/personal")]
-async fn delete_personal_recovery(headers: Headers, conn: DbConn) -> EmptyResult {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MasterPasswordProof {
+    master_password_hash: String,
+}
+
+/// Revokes the authenticated user's Personal Recovery Kit bundle, given the master password.
+#[delete("/tenancy/recovery/personal", data = "<data>")]
+async fn delete_personal_recovery(data: Json<MasterPasswordProof>, headers: Headers, conn: DbConn) -> EmptyResult {
     let tid = effective_tenant_id(&headers.user)?;
+    if !headers.user.check_valid_password(&data.master_password_hash) {
+        err_code!("Confirm your master password to revoke the recovery kit", 403);
+    }
     TenantRecoveryBundle::revoke_personal_kit(&tid, &headers.user.uuid, &conn).await
 }
 
@@ -250,7 +258,8 @@ struct PersonalRecoveryReset {
 }
 
 /// Sets a new master password for a signed-in user who proves they hold their Personal Recovery
-/// Kit. The user key is unchanged, so the kit keeps working; every other session is logged out.
+/// Kit. The user key is unchanged, so the kit keeps working. `set_password` rotates every device's
+/// refresh token, this one's too.
 #[post("/tenancy/recovery/personal/reset", data = "<data>")]
 async fn reset_with_personal_recovery(
     data: Json<PersonalRecoveryReset>,

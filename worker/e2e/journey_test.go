@@ -268,8 +268,46 @@ func TestLiveHostedJourney(t *testing.T) {
 				t.Fatalf("kit with a proof but master password hash %q: want 403, got %d %s", mp, r.code, r.body)
 			}
 		}
-		if got := e.str(t, "SELECT recovery_auth_hash FROM tenant_recovery_bundles WHERE user_uuid = $1", bob.uuid); got != stored {
-			t.Fatal("a refused kit upload replaced the stored proof")
+		// Nor replace the kit with one that cannot reset, or revoke it (DB-M3).
+		forged.RecoveryAuth, forged.MasterPasswordHash = "", ""
+		body, _ := json.Marshal(forged)
+		if r := call(t, "PUT", r1+"/api/tenancy/recovery/personal", bearer(tok.AccessToken), body); r.code != 403 {
+			t.Fatalf("kit without a master password hash: want 403, got %d %s", r.code, r.body)
+		}
+		for _, mp := range []string{`{}`, `{"masterPasswordHash":""}`,
+			`{"masterPasswordHash":"` + masterPasswordHash(masterKey(wrong, bob.email, kdfIterations), wrong) + `"}`} {
+			if r := call(t, "DELETE", r1+"/api/tenancy/recovery/personal", bearer(tok.AccessToken), []byte(mp)); r.code == 200 {
+				t.Fatalf("revoked the kit with %s", mp)
+			}
+		}
+		if got := e.str(t, "SELECT recovery_auth_hash FROM tenant_recovery_bundles WHERE user_uuid = $1 AND revoked_at IS NULL", bob.uuid); got != stored {
+			t.Fatal("a refused kit upload or revoke changed the stored kit")
+		}
+	})
+
+	t.Run("2b2 a password change revokes every earlier refresh token", func(t *testing.T) {
+		here := signedIn(t, e.ssoSignIn(t, r1, bob.claims(), bob.device()))
+		other := signedIn(t, e.ssoSignIn(t, r2, bob.claims(), bob.device()+"-phone"))
+		for _, a := range []tokenAnswer{here, other} {
+			if r, err := refresh(r1, *a.RefreshToken); err != nil || r.code != 200 {
+				t.Fatalf("refresh before the password change: %v %d %s", err, r.code, r.body)
+			}
+		}
+		newPassword := "bob new master password"
+		mk := masterKey(newPassword, bob.email, kdfIterations)
+		body, _ := json.Marshal(map[string]string{
+			"masterPasswordHash":    masterPasswordHash(masterKey(bob.password, bob.email, kdfIterations), bob.password),
+			"newMasterPasswordHash": masterPasswordHash(mk, newPassword), "key": encString(stretch(mk), bob.userKey),
+		})
+		if r := call(t, "POST", r1+"/api/accounts/password", bearer(here.AccessToken), body); r.code != 200 {
+			t.Fatalf("change password: %d %s", r.code, r.body)
+		}
+		bob.password = newPassword
+		// A thief's copy of any device's refresh token, this one's included, stops working.
+		for _, a := range []tokenAnswer{here, other} {
+			if r, err := refresh(r2, *a.RefreshToken); err != nil || r.code == 200 {
+				t.Fatalf("a refresh token survived the password change: %v %d", err, r.code)
+			}
 		}
 	})
 
@@ -292,11 +330,22 @@ func TestLiveHostedJourney(t *testing.T) {
 		}
 		other := make([]byte, 32)
 		_, _ = rand.Read(other)
+		phone := signedIn(t, e.ssoSignIn(t, r2, alice.claims(), alice.device()+"-phone"))
+		for _, rt := range []*string{tok.RefreshToken, phone.RefreshToken} {
+			if r, err := refresh(r1, *rt); err != nil || r.code != 200 {
+				t.Fatalf("refresh before the reset: %v %d %s", err, r.code, r.body)
+			}
+		}
 		if r := reset(kitAuth(other, salt)); r.code != 403 {
 			t.Fatalf("reset with another kit's proof: want 403, got %d %s", r.code, r.body)
 		}
 		if r := reset(kitAuth(secret, salt)); r.code != 200 {
 			t.Fatalf("reset with the kit: %d %s", r.code, r.body)
+		}
+		for _, rt := range []*string{tok.RefreshToken, phone.RefreshToken} {
+			if r, err := refresh(r1, *rt); err != nil || r.code == 200 {
+				t.Fatalf("a refresh token from before the reset still works: %v %d", err, r.code)
+			}
 		}
 
 		// A fresh sign-in unlocks with the new password only, and the kit still works.
