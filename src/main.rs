@@ -709,7 +709,7 @@ async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error>
         core = api::multi_tenant_routes("/api", core);
         identity = api::multi_tenant_routes("/identity", identity);
     }
-    let mut builder = rocket::custom(config)
+    let mut builder = rocket::custom(config.clone())
         .mount([basepath, "/"].concat(), api::web_routes())
         .mount([basepath, "/api"].concat(), core)
         .mount([basepath, "/events"].concat(), api::core_events_routes())
