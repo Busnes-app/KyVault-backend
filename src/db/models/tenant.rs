@@ -978,6 +978,9 @@ impl Tenant {
                 }
             }
 
+            if let Some(first) = extras.folders.first() {
+                super::folder::lock_and_check_folder_count(conn, &first.user_uuid, extras.folders.len())?;
+            }
             for folder in extras.folders {
                 diesel::insert_into(folders::table)
                     .values(folder)

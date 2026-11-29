@@ -130,6 +130,11 @@ async fn post_settings_domains(
 
     user.excluded_globals = to_string(&excluded_globals).unwrap_or_else(|_| "[]".to_owned());
     user.equivalent_domains = to_string(&equivalent_domains).unwrap_or_else(|_| "[]".to_owned());
+    if CONFIG.is_multi_tenant()
+        && user.excluded_globals.len() + user.equivalent_domains.len() > crate::tenancy::MAX_DOMAIN_SETTINGS_BYTES
+    {
+        err_code!("Domain settings are limited to 64 KiB", 400);
+    }
 
     user.update_active(
         &expected_stamp,

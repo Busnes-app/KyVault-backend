@@ -1045,6 +1045,7 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     // Since we check for the size of the encrypted note length, we need to do that here to pre-validate it.
     // TODO: See if we can optimize the whole cipher adding/importing and prevent duplicate code and checks.
     Cipher::validate_cipher_data(&data.account_data.ciphers)?;
+    crate::tenancy::check_folder_write(data.account_data.folders.iter().map(|f| f.name.as_str()), 0, 0)?;
 
     let user_id = &headers.user.uuid;
 

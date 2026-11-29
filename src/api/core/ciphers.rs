@@ -782,6 +782,8 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
     // Read and create the folders
     let existing_folders: HashSet<Option<FolderId>> =
         Folder::find_by_user(&headers.user.uuid, &conn).await.into_iter().map(|f| Some(f.uuid)).collect();
+    let adding = data.folders.iter().filter(|f| !existing_folders.contains(&f.id)).count();
+    crate::tenancy::check_folder_write(data.folders.iter().map(|f| f.name.as_str()), existing_folders.len(), adding)?;
     let mut folders: Vec<FolderId> = Vec::with_capacity(data.folders.len());
     let mut pending_folders: Vec<Folder> = Vec::new();
     for folder in data.folders {

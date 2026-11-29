@@ -1268,6 +1268,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
                 if cfg.push_enabled {
                     err!("`PUSH_ENABLED=false` is required when `TENANCY_MODE=multi`");
                 }
+                // D17: no sharing on hosted at launch, and emergency access is sharing.
+                if cfg.tenancy_allow_emergency_access {
+                    err!("`TENANCY_ALLOW_EMERGENCY_ACCESS=false` is required when `TENANCY_MODE=multi`");
+                }
             }
         }
         other => {
@@ -2248,7 +2252,7 @@ mod tests {
     #[cfg(all(postgresql, any(feature = "hosted", feature = "kye2e")))]
     #[test]
     fn multi_tenant_keeps_every_startup_check() {
-        let cases: [(&str, fn(&mut ConfigItems)); 21] = [
+        let cases: [(&str, fn(&mut ConfigItems)); 22] = [
             ("KY_CELLS", |c| c.ky_cells = String::new()),
             ("SSO_ONLY=true", |c| c.sso_only = false),
             ("https://", |c| c.sso_authority = "http://kyidentity.test".to_owned()),
@@ -2269,6 +2273,7 @@ mod tests {
             ("IP_HEADER_TRUSTED_PROXIES", |c| c.ip_header_trusted_proxies = "10.0.0.1,0.0.0.0/0".to_owned()),
             ("HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS=true", |c| c.http_request_block_non_global_ips = false),
             ("`https://` `DOMAIN`", |c| c.domain = "http://vault.example.com".to_owned()),
+            ("TENANCY_ALLOW_EMERGENCY_ACCESS=false", |c| c.tenancy_allow_emergency_access = true),
             ("PUSH_ENABLED=false", |c| {
                 c.push_enabled = true;
                 c.push_installation_id = "installation-id".to_owned();

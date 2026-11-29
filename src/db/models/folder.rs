@@ -4,9 +4,10 @@ use diesel::prelude::*;
 use serde_json::Value;
 
 use crate::{
+    CONFIG,
     api::EmptyResult,
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         schema::{folders, folders_ciphers},
     },
     error::MapResult,
@@ -14,6 +15,19 @@ use crate::{
 use macros::UuidFromParam;
 
 use super::{CipherId, User, UserId};
+
+/// Hosted: locks the user row (lock order `tenants -> users`), then refuses `adding` folders
+/// past `MAX_FOLDERS_PER_USER`, so concurrent creates and imports cannot pass on one count.
+pub fn lock_and_check_folder_count(conn: &mut DbConnInner, user_uuid: &UserId, adding: usize) -> EmptyResult {
+    #[cfg(postgresql)]
+    #[allow(irrefutable_let_patterns, reason = "single-variant when only postgresql is compiled in")]
+    if let DbConnInner::Postgresql(pg) = conn {
+        use crate::db::schema::users;
+        users::table.find(user_uuid).select(users::uuid).for_update().first::<String>(pg).optional()?;
+    }
+    let existing = folders::table.filter(folders::user_uuid.eq(user_uuid)).count().get_result::<i64>(conn)?;
+    crate::tenancy::check_folder_write(std::iter::empty(), usize::try_from(existing).unwrap_or(usize::MAX), adding)
+}
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = folders)]
@@ -73,6 +87,13 @@ impl FolderCipher {
 /// Database methods
 impl Folder {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+        if CONFIG.is_multi_tenant() {
+            self.updated_at = Utc::now().naive_utc();
+            self.save_hosted(conn).await?;
+            // After the write: the row lock in `save_hosted` is what serialises folder creates.
+            User::update_uuid_revision(&self.user_uuid, conn).await;
+            return Ok(());
+        }
         User::update_uuid_revision(&self.user_uuid, conn).await;
         self.updated_at = Utc::now().naive_utc();
 
@@ -96,6 +117,25 @@ impl Folder {
                     .map_res("Error saving folder")
             }
         }
+    }
+
+    /// Hosted (M2): caps the name, and counts and writes a new folder under the user row lock.
+    async fn save_hosted(&self, conn: &DbConn) -> EmptyResult {
+        crate::tenancy::check_folder_write([self.name.as_str()], 0, 0)?;
+        conn.run(move |conn| {
+            conn.transaction::<(), crate::Error, _>(|conn| {
+                if folders::table.find(&self.uuid).count().get_result::<i64>(conn)? == 0 {
+                    lock_and_check_folder_count(conn, &self.user_uuid, 1)?;
+                    diesel::insert_into(folders::table).values(self).execute(conn).map_res("Error saving folder")
+                } else {
+                    diesel::update(folders::table.find(&self.uuid))
+                        .set(self)
+                        .execute(conn)
+                        .map_res("Error saving folder")
+                }
+            })
+        })
+        .await
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {

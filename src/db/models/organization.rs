@@ -808,26 +808,32 @@ impl Membership {
 
     pub async fn find_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
-            users_organizations::table
-                .filter(users_organizations::user_uuid.eq(user_uuid))
-                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                .load::<Self>(conn)
-                .unwrap_or_default()
+            in_user_tenant!(
+                users_organizations::table
+                    .filter(users_organizations::user_uuid.eq(user_uuid))
+                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32)),
+                users_organizations::org_uuid,
+                user_uuid
+            )
+            .load::<Self>(conn)
+            .unwrap_or_default()
         })
         .await
     }
 
     pub async fn find_accepted_and_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
-            users_organizations::table
-                .filter(users_organizations::user_uuid.eq(user_uuid))
-                .filter(
+            in_user_tenant!(
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user_uuid)).filter(
                     users_organizations::status
                         .eq(MembershipStatus::Accepted as i32)
                         .or(users_organizations::status.eq(MembershipStatus::Confirmed as i32)),
-                )
-                .load::<Self>(conn)
-                .unwrap_or_default()
+                ),
+                users_organizations::org_uuid,
+                user_uuid
+            )
+            .load::<Self>(conn)
+            .unwrap_or_default()
         })
         .await
     }
@@ -970,11 +976,15 @@ impl Membership {
 
     pub async fn find_by_user_and_org(user_uuid: &UserId, org_uuid: &OrganizationId, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| {
-            users_organizations::table
-                .filter(users_organizations::user_uuid.eq(user_uuid))
-                .filter(users_organizations::org_uuid.eq(org_uuid))
-                .first::<Self>(conn)
-                .ok()
+            in_user_tenant!(
+                users_organizations::table
+                    .filter(users_organizations::user_uuid.eq(user_uuid))
+                    .filter(users_organizations::org_uuid.eq(org_uuid)),
+                users_organizations::org_uuid,
+                user_uuid
+            )
+            .first::<Self>(conn)
+            .ok()
         })
         .await
     }
@@ -985,22 +995,29 @@ impl Membership {
         conn: &DbConn,
     ) -> Option<Self> {
         conn.run(move |conn| {
-            users_organizations::table
-                .filter(users_organizations::user_uuid.eq(user_uuid))
-                .filter(users_organizations::org_uuid.eq(org_uuid))
-                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                .first::<Self>(conn)
-                .ok()
+            in_user_tenant!(
+                users_organizations::table
+                    .filter(users_organizations::user_uuid.eq(user_uuid))
+                    .filter(users_organizations::org_uuid.eq(org_uuid))
+                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32)),
+                users_organizations::org_uuid,
+                user_uuid
+            )
+            .first::<Self>(conn)
+            .ok()
         })
         .await
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
-            users_organizations::table
-                .filter(users_organizations::user_uuid.eq(user_uuid))
-                .load::<Self>(conn)
-                .expect("Error loading user organizations")
+            in_user_tenant!(
+                users_organizations::table.filter(users_organizations::user_uuid.eq(user_uuid)),
+                users_organizations::org_uuid,
+                user_uuid
+            )
+            .load::<Self>(conn)
+            .expect("Error loading user organizations")
         })
         .await
     }

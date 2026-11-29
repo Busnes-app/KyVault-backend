@@ -324,6 +324,14 @@ async fn resend_invite(emer_id: EmergencyAccessId, headers: Headers, conn: DbCon
     };
 
     let grantor_user = headers.user;
+    if CONFIG.is_multi_tenant() {
+        // The address may have moved to another tenant since the invite (DB-M2).
+        crate::tenancy::ensure_same_tenant(
+            grantor_user.tenant_id.as_deref(),
+            grantee_user.tenant_id.as_deref(),
+            "emergency_access::resend_invite",
+        )?;
+    }
 
     if CONFIG.mail_enabled() {
         mail::send_emergency_access_invite(
@@ -389,6 +397,14 @@ async fn accept_invite(
     let Some(grantor_user) = User::find_by_uuid(&emergency_access.grantor_uuid, &conn).await else {
         err!("Grantor user not found.")
     };
+
+    if CONFIG.is_multi_tenant() {
+        crate::tenancy::ensure_same_tenant(
+            grantor_user.tenant_id.as_deref(),
+            grantee_user.tenant_id.as_deref(),
+            "emergency_access::accept_invite",
+        )?;
+    }
 
     if emer_id == claims.emer_id
         && grantor_user.name == claims.grantor_name
