@@ -716,13 +716,17 @@ async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error>
         .mount([basepath, "/identity"].concat(), identity)
         .mount([basepath, "/icons"].concat(), api::icons_routes())
         .mount([basepath, "/notifications"].concat(), api::notifications_routes())
-        // Private worker API: fixed path, not under DOMAIN's base path; 404 unless multi-tenant.
-        .mount("/internal/tenancy/v1", api::internal_tenancy_routes())
         .register([basepath, "/"].concat(), api::web_catchers())
         .register([basepath, "/api"].concat(), api::core_catchers());
 
-    if !CONFIG.is_multi_tenant() {
+    // The private worker API sits at a fixed path, not under DOMAIN's base path. In multi mode
+    // it is served only on TENANCY_INTERNAL_LISTEN; in single mode it answers 404.
+    let mut internal = None;
+    if CONFIG.is_multi_tenant() {
+        internal = Some(internal_rocket(&config, pool.clone()).await?);
+    } else {
         builder = builder
+            .mount("/internal/tenancy/v1", api::internal_tenancy_routes())
             .mount([basepath, "/admin"].concat(), api::admin_routes())
             .register([basepath, "/admin"].concat(), api::admin_catchers());
     }
@@ -738,6 +742,20 @@ async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error>
         .await?;
 
     CONFIG.set_rocket_shutdown_handle(instance.shutdown());
+
+    if let Some(internal) = internal {
+        let (stop_internal, public_stopping) = (internal.shutdown(), instance.shutdown());
+        tokio::spawn(async move {
+            if let Err(e) = internal.launch().await {
+                error!("The private management listener failed: {e}");
+                exit(1);
+            }
+        });
+        tokio::spawn(async move {
+            public_stopping.await;
+            stop_internal.notify();
+        });
+    }
 
     spawn_shutdown_signal_handler();
 
@@ -765,6 +783,24 @@ async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error>
 
     info!("Vaultwarden process exited!");
     Ok(())
+}
+
+/// The private management listener (`TENANCY_INTERNAL_LISTEN`), on its own port.
+async fn internal_rocket(public: &rocket::Config, pool: db::DbPool) -> Result<rocket::Rocket<rocket::Ignite>, Error> {
+    let Some(addr) = CONFIG.tenancy_internal_listen().as_deref().and_then(tenancy::parse_internal_listen) else {
+        err!("`TENANCY_INTERNAL_LISTEN` is required when `TENANCY_MODE=multi`");
+    };
+    if addr.port() == public.port {
+        err!("`TENANCY_INTERNAL_LISTEN` must use its own port, not the public `ROCKET_PORT`");
+    }
+    let mut config = public.clone();
+    config.address = addr.ip();
+    config.port = addr.port();
+    Ok(rocket::custom(config)
+        .mount("/internal/tenancy/v1", api::internal_tenancy_routes())
+        .manage(pool)
+        .ignite()
+        .await?)
 }
 
 #[cfg(unix)]

@@ -10,6 +10,8 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -263,18 +265,52 @@ func TestLivePostgres(t *testing.T) {
 				{"Authorization": "Bearer " + internalToken + "x"},
 				{"Authorization": "Basic " + internalToken},
 			} {
-				if r := call(t, "GET", base+"/internal/tenancy/v1/health", h, nil); r.code != 401 {
+				if r := call(t, "GET", internalBase[base]+"/internal/tenancy/v1/health", h, nil); r.code != 401 {
 					t.Fatalf("%s health with %v: want 401, got %d", base, h, r.code)
 				}
 			}
 			body := []byte(`{"orgs":[{"id":"dddddddd-0000-4000-8000-000000000004","status":"active","enabled":true,"home_region":"eu-west-1"}]}`)
-			if r := call(t, "POST", base+"/internal/tenancy/v1/orgs/reconcile",
+			if r := call(t, "POST", internalBase[base]+"/internal/tenancy/v1/orgs/reconcile",
 				map[string]string{"Authorization": "Bearer nope", "Content-Type": "application/json"}, body); r.code != 401 {
 				t.Fatalf("unauthenticated reconcile: %d", r.code)
 			}
 		}
 		if _, ok := e.tenant(t, "dddddddd-0000-4000-8000-000000000004"); ok {
 			t.Fatal("unauthenticated reconcile created a tenant")
+		}
+
+		// The public listener does not serve the management API, even with the right secret.
+		good := map[string]string{"Authorization": "Bearer " + internalToken}
+		for _, base := range []string{r1, r2} {
+			if r := call(t, "GET", base+"/internal/tenancy/v1/health", good, nil); r.code != 404 {
+				t.Fatalf("%s public management API: want 404, got %d", base, r.code)
+			}
+		}
+
+		// After 10 failures a peer is refused before the secret is compared; other peers are not.
+		peer := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+			DialContext: (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)}}).DialContext,
+		}}
+		peerGet := func(token string) int {
+			req, _ := http.NewRequest("GET", internalBase[r2]+"/internal/tenancy/v1/health", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			res, err := peer.Do(req)
+			if err != nil {
+				t.Fatalf("peer request: %v", err)
+			}
+			res.Body.Close()
+			return res.StatusCode
+		}
+		for i := 0; i < 10; i++ {
+			if code := peerGet("wrong-" + internalToken); code != 401 {
+				t.Fatalf("failure %d: want 401, got %d", i+1, code)
+			}
+		}
+		if code := peerGet(internalToken); code != 429 {
+			t.Fatalf("limited peer with the right secret: want 429, got %d", code)
+		}
+		if r := internal(t, r2, "GET", "health", nil); r.code != 200 {
+			t.Fatalf("worker address after another peer's failures: want 200, got %d", r.code)
 		}
 	})
 
@@ -885,7 +921,7 @@ func TestLivePostgres(t *testing.T) {
 		hdr := map[string]string{"Authorization": "Bearer " + internalToken, "Content-Type": "application/json"}
 		done := make(chan resp, 1)
 		go func() {
-			r, err := callErr("POST", r1+"/internal/tenancy/v1/users/erase", hdr, body)
+			r, err := callErr("POST", internalBase[r1]+"/internal/tenancy/v1/users/erase", hdr, body)
 			if err != nil {
 				r = resp{0, []byte(err.Error())}
 			}
