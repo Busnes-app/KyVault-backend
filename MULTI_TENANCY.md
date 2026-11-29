@@ -66,6 +66,21 @@ Two processes share one PostgreSQL database:
   The user holds the recovery secret offline, so the server never sees plaintext. There is
   no server escrow and no organisation-admin escrow: an administrator cannot recover a
   member's vault.
+  - Saving (`PUT`) or revoking (`DELETE`) a kit needs the current `masterPasswordHash` in
+    the body (`403` without it), so a stolen session cannot replace, revoke or enrol a kit.
+  - **Forgotten master password.** When it saves a kit, the client also sends `recoveryAuth`:
+    32 bytes from HKDF-SHA256 over the kit secret and salt, info
+    `KyVault personal recovery auth v1`. The server keeps only the proof's SHA-256.
+  - A signed-in user who opened the kit calls `POST /api/tenancy/recovery/personal/reset`
+    with `recoveryAuth`, `newMasterPasswordHash` and `key`: the unchanged user key, wrapped
+    with the new master key. It sets the new password, clears the hint, rotates the security
+    stamp, which rotates every device's refresh token.
+  - A wrong proof gets `403`. A kit saved without a proof gets `409` until a new kit is saved.
+    The user key does not change, so the kit keeps working.
+- **Credential changes revoke sessions.** Every password change (including KDF and key
+  rotation, emergency takeover, organisation recovery and the kit reset) resets the security
+  stamp, and `User::reset_security_stamp` rotates every device's refresh token, the acting
+  device's too. An earlier refresh token then gets `400 invalid_grant`.
 
 ### Startup refuses to run multi-tenant without
 

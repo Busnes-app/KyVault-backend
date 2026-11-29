@@ -144,6 +144,7 @@ func items(t *testing.T, r resp, key []byte) map[string]string {
 func (e *env) saveKit(t *testing.T, m *member, token string) {
 	t.Helper()
 	secret, p := newKit(m.userKey, m.privateKey, m.org, m.uuid)
+	p.MasterPasswordHash = masterPasswordHash(masterKey(m.password, m.email, kdfIterations), m.password)
 	body, _ := json.Marshal(p)
 	eventually(t, 20*time.Second, "save recovery kit", func() error {
 		if r := call(t, "PUT", r1+"/api/tenancy/recovery/personal", bearer(token), body); r.code != 200 {
@@ -391,6 +392,111 @@ func TestLiveHostedJourney(t *testing.T) {
 				t.Fatalf("%s: recovered key does not open the vault: %v", m.email, got)
 			}
 		}
+	})
+
+	t.Run("2b a session alone cannot enrol a reset credential", func(t *testing.T) {
+		tok := signedIn(t, e.ssoSignIn(t, r1, bob.claims(), bob.device()))
+		stored := e.str(t, "SELECT recovery_auth_hash FROM tenant_recovery_bundles WHERE user_uuid = $1", bob.uuid)
+		_, forged := newKit(bob.userKey, bob.privateKey, bob.org, bob.uuid)
+		wrong := "a guessed master password"
+		for _, mp := range []string{"", masterPasswordHash(masterKey(wrong, bob.email, kdfIterations), wrong)} {
+			forged.MasterPasswordHash = mp
+			body, _ := json.Marshal(forged)
+			if r := call(t, "PUT", r1+"/api/tenancy/recovery/personal", bearer(tok.AccessToken), body); r.code != 403 {
+				t.Fatalf("kit with a proof but master password hash %q: want 403, got %d %s", mp, r.code, r.body)
+			}
+		}
+		// Nor replace the kit with one that cannot reset, or revoke it (DB-M3).
+		forged.RecoveryAuth, forged.MasterPasswordHash = "", ""
+		body, _ := json.Marshal(forged)
+		if r := call(t, "PUT", r1+"/api/tenancy/recovery/personal", bearer(tok.AccessToken), body); r.code != 403 {
+			t.Fatalf("kit without a master password hash: want 403, got %d %s", r.code, r.body)
+		}
+		for _, mp := range []string{`{}`, `{"masterPasswordHash":""}`,
+			`{"masterPasswordHash":"` + masterPasswordHash(masterKey(wrong, bob.email, kdfIterations), wrong) + `"}`} {
+			if r := call(t, "DELETE", r1+"/api/tenancy/recovery/personal", bearer(tok.AccessToken), []byte(mp)); r.code == 200 {
+				t.Fatalf("revoked the kit with %s", mp)
+			}
+		}
+		if got := e.str(t, "SELECT recovery_auth_hash FROM tenant_recovery_bundles WHERE user_uuid = $1 AND revoked_at IS NULL", bob.uuid); got != stored {
+			t.Fatal("a refused kit upload or revoke changed the stored kit")
+		}
+	})
+
+	t.Run("2b2 a password change revokes every earlier refresh token", func(t *testing.T) {
+		here := signedIn(t, e.ssoSignIn(t, r1, bob.claims(), bob.device()))
+		other := signedIn(t, e.ssoSignIn(t, r2, bob.claims(), bob.device()+"-phone"))
+		for _, a := range []tokenAnswer{here, other} {
+			if r, err := refresh(r1, *a.RefreshToken); err != nil || r.code != 200 {
+				t.Fatalf("refresh before the password change: %v %d %s", err, r.code, r.body)
+			}
+		}
+		newPassword := "bob new master password"
+		mk := masterKey(newPassword, bob.email, kdfIterations)
+		body, _ := json.Marshal(map[string]string{
+			"masterPasswordHash":    masterPasswordHash(masterKey(bob.password, bob.email, kdfIterations), bob.password),
+			"newMasterPasswordHash": masterPasswordHash(mk, newPassword), "key": encString(stretch(mk), bob.userKey),
+		})
+		if r := call(t, "POST", r1+"/api/accounts/password", bearer(here.AccessToken), body); r.code != 200 {
+			t.Fatalf("change password: %d %s", r.code, r.body)
+		}
+		bob.password = newPassword
+		// A thief's copy of any device's refresh token, this one's included, stops working.
+		for _, a := range []tokenAnswer{here, other} {
+			if r, err := refresh(r2, *a.RefreshToken); err != nil || r.code == 200 {
+				t.Fatalf("a refresh token survived the password change: %v %d", err, r.code)
+			}
+		}
+	})
+
+	t.Run("2c the kit resets a forgotten master password", func(t *testing.T) {
+		tok := signedIn(t, e.ssoSignIn(t, r1, alice.claims(), alice.device()))
+		var kit kitPayload
+		call(t, "GET", r1+"/api/tenancy/recovery/personal", bearer(tok.AccessToken), nil).json(t, &kit)
+		secret, err := kitSecretBytes(alice.kitSecret)
+		must(t, err)
+		salt, err := std.DecodeString(kit.KdfParams.Salt)
+		must(t, err)
+		userKey := alice.recover(t, r2, tok.AccessToken)
+
+		newPassword := "alice new master password"
+		mk := masterKey(newPassword, alice.email, kdfIterations)
+		reset := func(proof string) resp {
+			body, _ := json.Marshal(map[string]string{"recoveryAuth": proof,
+				"newMasterPasswordHash": masterPasswordHash(mk, newPassword), "key": encString(stretch(mk), userKey)})
+			return call(t, "POST", r2+"/api/tenancy/recovery/personal/reset", bearer(tok.AccessToken), body)
+		}
+		other := make([]byte, 32)
+		_, _ = rand.Read(other)
+		phone := signedIn(t, e.ssoSignIn(t, r2, alice.claims(), alice.device()+"-phone"))
+		for _, rt := range []*string{tok.RefreshToken, phone.RefreshToken} {
+			if r, err := refresh(r1, *rt); err != nil || r.code != 200 {
+				t.Fatalf("refresh before the reset: %v %d %s", err, r.code, r.body)
+			}
+		}
+		if r := reset(kitAuth(other, salt)); r.code != 403 {
+			t.Fatalf("reset with another kit's proof: want 403, got %d %s", r.code, r.body)
+		}
+		if r := reset(kitAuth(secret, salt)); r.code != 200 {
+			t.Fatalf("reset with the kit: %d %s", r.code, r.body)
+		}
+		for _, rt := range []*string{tok.RefreshToken, phone.RefreshToken} {
+			if r, err := refresh(r1, *rt); err != nil || r.code == 200 {
+				t.Fatalf("a refresh token from before the reset still works: %v %d", err, r.code)
+			}
+		}
+
+		// A fresh sign-in unlocks with the new password only, and the kit still works.
+		fresh := signedIn(t, e.ssoSignIn(t, r1, alice.claims(), alice.device()))
+		if _, err := decString(stretch(masterKey(alice.password, alice.email, kdfIterations)), fresh.Key); err == nil {
+			t.Fatal("the forgotten password still unlocks the vault")
+		}
+		alice.password = newPassword
+		key := alice.unlock(t, fresh)
+		if got := items(t, call(t, "GET", r2+"/api/sync", bearer(fresh.AccessToken), nil), key); got[ids[alice.sub]] != alice.email+" secret" {
+			t.Fatalf("vault after the reset: %v", got)
+		}
+		alice.recover(t, r1, fresh.AccessToken)
 	})
 
 	t.Run("3 backup and restore", func(t *testing.T) {
