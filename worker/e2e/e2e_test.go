@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -208,6 +209,49 @@ func TestLivePostgres(t *testing.T) {
 			if e.num(t, "SELECT count(*) FROM information_schema.tables WHERE table_name = $1", tbl) != 1 {
 				t.Fatalf("table %s missing on PostgreSQL", tbl)
 			}
+		}
+	})
+
+	t.Run("1b hosted surface and single mode on a tenant database", func(t *testing.T) {
+		// Multi mode mounts no organisation, sharing, email-change or registration route:
+		// unmounted answers 404 before auth; a mounted route answers 401.
+		for _, base := range []string{r1, r2} {
+			for _, c := range []struct{ method, path string }{
+				{"POST", "/api/accounts/email-token"},
+				{"POST", "/api/accounts/email"},
+				{"POST", "/api/organizations"},
+				{"GET", "/api/organizations/" + orgA + "/users"},
+				{"PUT", "/api/ciphers/share"},
+				{"POST", "/api/ciphers/create"},
+				{"POST", "/identity/accounts/register/send-verification-email"},
+			} {
+				if r := call(t, c.method, base+c.path, nil, []byte("{}")); r.code != 404 {
+					t.Fatalf("%s %s%s: want 404, got %d", c.method, base, c.path, r.code)
+				}
+			}
+			if r := call(t, "POST", base+"/api/ciphers", nil, []byte("{}")); r.code != 401 {
+				t.Fatalf("%s personal cipher route: want 401, got %d", base, r.code)
+			}
+		}
+		if r := call(t, "POST", single+"/api/accounts/email-token", nil, []byte("{}")); r.code != 401 {
+			t.Fatalf("single-tenant email change: want 401, got %d", r.code)
+		}
+
+		// Single mode refuses a database that holds tenants.
+		name := "kyvault-e2e-single-on-pg"
+		startReplica(t, name, t.TempDir(), []string{
+			"DATA_FOLDER=/data", "DATABASE_URL=postgresql://vault:vaultpw@127.0.0.1:" + pgPort + "/vault",
+			"ROCKET_ADDRESS=127.0.0.1", "ROCKET_PORT=58086", "WEB_VAULT_ENABLED=false", "DOMAIN=http://127.0.0.1:58086",
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "docker", "wait", name).Output()
+		if err != nil || strings.TrimSpace(string(out)) == "0" {
+			dockerLogs(t, name)
+			t.Fatalf("single mode on a tenant database must exit non-zero: %q %v", out, err)
+		}
+		if logs, _ := exec.Command("docker", "logs", name).CombinedOutput(); !strings.Contains(string(logs), "This database holds tenants") {
+			t.Fatalf("single mode exited for another reason:\n%s", logs)
 		}
 	})
 

@@ -730,7 +730,7 @@ func replicaEnv(port string) []string {
 		"SSO_ENABLED=true", "SSO_ONLY=true", "SSO_AUTHORITY=" + issuer,
 		"SSO_CLIENT_ID=" + clientID, "SSO_CLIENT_SECRET=" + clientSecret,
 		"SSO_AUTH_ONLY_NOT_SESSION=true", "SSL_CERT_FILE=/data/ca.pem",
-		"SIGNUPS_ALLOWED=false",
+		"SIGNUPS_ALLOWED=false", "EMAIL_CHANGE_ALLOWED=false",
 		"DOMAIN=" + domain,
 		"AWS_EC2_METADATA_DISABLED=true",
 		"ROCKET_ADDRESS=127.0.0.1", "ROCKET_PORT=" + port,

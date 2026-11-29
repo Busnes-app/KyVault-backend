@@ -3,7 +3,9 @@
 `Busnes-app/KyVault-backend` is an AGPL-3.0-only fork of Vaultwarden that serves many
 KyIdentity organisations from one shared install. With `TENANCY_MODE=single` (the default)
 it is plain Vaultwarden: no tenancy table is consulted and `/internal/tenancy/v1/*` answers
-`404`.
+`404`. The `hosted` build refuses to start in single mode, so a missing `TENANCY_MODE` stops
+it instead of running plain Vaultwarden on the shared database. Every build refuses single
+mode on a database whose `tenants` table has rows.
 
 Two processes share one PostgreSQL database:
 
@@ -47,6 +49,12 @@ Two processes share one PostgreSQL database:
     other org is refused on every way in with `403` (or `503` when authority is stale).
 - Object storage keys are cell-scoped: `cells/<cell>/tenants/<tenant_id>/attachments/<cipher>/<id>`
   and `cells/<cell>/tenants/<tenant_id>/sends/<send>/<id>`.
+- **Mounted routes.** Multi-tenant mode mounts only the `/api` and `/identity` routes listed in
+  `src/api/multi_tenant_routes.txt`; everything else answers `404`. Left out at launch (owner
+  decision D17): every organisation, collection, sharing, admin-cipher and public-API route,
+  email change (KyIdentity owns identity) and the registration routes. A test fails when a
+  route is added or removed without updating the list, so upstream merges add no hosted
+  surface until it is reviewed.
 - Sends are always off in multi-tenant mode. Emergency access is off unless
   `TENANCY_ALLOW_EMERGENCY_ACCESS=true`.
 - **Recovery Kit** (`/api/tenancy/recovery/personal`) stores only a client-wrapped user key.
@@ -62,7 +70,10 @@ and refuse `TENANCY_MODE=multi` outright. Also an `https://` `SSO_AUTHORITY`, `K
 and `SSO_ONLY=true`, `SIGNUPS_ALLOWED=false`, an unset `ADMIN_TOKEN`, a PostgreSQL
 `DATABASE_URL`, an `s3://` `ATTACHMENTS_FOLDER`, `TENANCY_INTERNAL_API_SECRET` of at least
 32 characters, `TENANCY_AUTHORITY_MAX_AGE_SECS` between 60 and 900, a
-`TENANCY_PG_NOTIFY_CHANNEL` of `[a-z0-9_]{1,63}`, and a pre-provisioned `rsa_key.pem`.
+`TENANCY_PG_NOTIFY_CHANNEL` of `[a-z0-9_]{1,63}`, an `https://` `DOMAIN`,
+`EMAIL_CHANGE_ALLOWED=false`, `SSO_DEBUG_TOKENS=false`, `PUSH_ENABLED=false`,
+`HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS=true`, an unset `SIGNUPS_DOMAINS_WHITELIST`,
+`IP_HEADER_TRUSTED_PROXIES` other than `all` or a `/0` range, and a pre-provisioned `rsa_key.pem`.
 Replicas must share that key. A replica never generates its own.
 
 ### Cross-replica disconnects
@@ -157,7 +168,8 @@ and `oidcverify` (RS256 back-channel logout).
 
 | Variable | Default | |
 | --- | --- | --- |
-| `TENANCY_MODE` | `single` | `multi` enables everything above |
+| `TENANCY_MODE` | `single` | `multi` enables everything above. The `hosted` build refuses anything else |
+| `EMAIL_CHANGE_ALLOWED` | `true` | Must be `false` in multi mode |
 | `KY_CELLS` | — | Comma-separated list of 1–32 cell slugs this deployment serves (e.g. `eu-west-1,eu-west-2`); orgs homed elsewhere are refused with `403` (C5) |
 | `TENANCY_INTERNAL_API_SECRET` | — | ≥ 32 chars, shared with the worker |
 | `TENANCY_AUTHORITY_MAX_AGE_SECS` | `900` | 60–900 |

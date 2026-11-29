@@ -210,6 +210,12 @@ impl Tenant {
         conn.run(move |conn| tenants::table.filter(tenants::id.eq(id)).first::<Self>(conn).ok()).await
     }
 
+    /// Whether this database has ever served multi-tenant mode.
+    pub async fn any_exist(conn: &DbConn) -> QueryResult<bool> {
+        conn.run(move |conn| diesel::select(diesel::dsl::exists(tenants::table.select(tenants::id))).get_result(conn))
+            .await
+    }
+
     pub async fn list_all(conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| tenants::table.load::<Self>(conn).unwrap_or_default()).await
     }
