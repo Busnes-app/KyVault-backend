@@ -737,7 +737,8 @@ func TestLivePostgres(t *testing.T) {
 			t.Errorf("refused import left %d folder rows", n)
 		}
 		// Organisation import and sharing are not mounted on hosted (owner decision D17): they
-		// write nothing. Restore their grant and atomicity tests with the routes.
+		// are refused (the import path falls through to the cipher-by-id route) and write nothing.
+		// Restore their grant and atomicity tests with the routes.
 		orgItem := item("2.over-org|a|b", int(room))
 		orgItem["organizationId"] = orgOA
 		overOrg, _ := json.Marshal(map[string]any{"ciphers": []map[string]any{orgItem}})
@@ -750,8 +751,8 @@ func TestLivePostgres(t *testing.T) {
 			{"POST", "/api/ciphers/import-organization?organizationId=" + orgOA, overOrg},
 			{"PUT", "/api/ciphers/" + shareID + "/share", share},
 		} {
-			if r := call(t, c.method, r1+c.path, bearer(tokImp), c.body); r.code != 404 {
-				t.Fatalf("%s %s on hosted: want 404, got %d %s", c.method, c.path, r.code, r.body)
+			if r := call(t, c.method, r1+c.path, bearer(tokImp), c.body); r.code < 400 || r.code >= 500 {
+				t.Fatalf("%s %s on hosted: want a refusal, got %d %s", c.method, c.path, r.code, r.body)
 			}
 		}
 		if n := e.num(t, "SELECT count(*) FROM ciphers WHERE name = '2.over-org|a|b' OR (uuid = $1 AND organization_uuid IS NOT NULL)", shareID); n != 0 {
