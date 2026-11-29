@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -308,14 +309,27 @@ func TestLiveHostedJourney(t *testing.T) {
 		if r := folder(strings.Repeat("a", 4097)); r.code != 400 {
 			t.Fatalf("4097-byte folder name: want 400, got %d", r.code)
 		}
-		e.exec(t, `INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name)
-			SELECT gen_random_uuid()::text, now(), now(), $1, '2.f|a|b' FROM generate_series(1, 999)`, carol.uuid)
-		defer e.exec(t, "DELETE FROM folders WHERE user_uuid = $1", carol.uuid)
 		if r := folder(strings.Repeat("a", 4096)); r.code != 200 {
-			t.Fatalf("folder 1000: %d %s", r.code, r.body)
+			t.Fatalf("4096-byte folder name: %d %s", r.code, r.body)
 		}
-		if r := folder("2.f|a|b"); r.code != 400 {
-			t.Fatalf("folder 1001: want 400, got %d", r.code)
+		e.exec(t, `INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name)
+			SELECT gen_random_uuid()::text, now(), now(), $1, '2.f|a|b' FROM generate_series(1, 998)`, carol.uuid)
+		defer e.exec(t, "DELETE FROM folders WHERE user_uuid = $1", carol.uuid)
+		// A create racing another one at 999 folders waits for it under the user row lock, then
+		// recounts: the other create (this transaction) takes folder 1000.
+		ctx := context.Background()
+		tx, err := e.db.Begin(ctx)
+		must(t, err)
+		t.Cleanup(func() { _ = tx.Rollback(ctx) })
+		_, err = tx.Exec(ctx, "SELECT uuid FROM users WHERE uuid = $1 FOR UPDATE", carol.uuid)
+		must(t, err)
+		_, err = tx.Exec(ctx, `INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name)
+			VALUES (gen_random_uuid()::text, now(), now(), $1, '2.f|a|b')`, carol.uuid)
+		must(t, err)
+		body, _ := json.Marshal(map[string]string{"name": "2.f|a|b"})
+		r := e.commitWhenBlocked(t, tx, func() (resp, error) { return callErr("POST", r1+"/api/folders", bearer(tok), body) })
+		if n := e.num(t, "SELECT count(*) FROM folders WHERE user_uuid = $1", carol.uuid); r.code != 400 || n != 1000 {
+			t.Fatalf("create racing folder 1000: %d, %d folders", r.code, n)
 		}
 		imp, _ := json.Marshal(map[string]any{"ciphers": []any{}, "folderRelationships": []any{},
 			"folders": []map[string]string{{"name": "2.f|a|b"}}})
@@ -325,6 +339,46 @@ func TestLiveHostedJourney(t *testing.T) {
 		big, _ := json.Marshal(map[string]any{"equivalentDomains": [][]string{{strings.Repeat("a", 65536)}}})
 		if r := call(t, "POST", r1+"/api/settings/domains", bearer(tok), big); r.code != 400 {
 			t.Fatalf("64 KiB of domain settings: want 400, got %d", r.code)
+		}
+	})
+
+	t.Run("1d key rotation cannot store an oversized folder name", func(t *testing.T) {
+		dave := &member{sub: "sub-dave", email: "dave@e2e.test", org: orgA, password: "dave master password"}
+		e.onboard(t, dave)
+		tok := signedIn(t, e.ssoSignIn(t, r1, dave.claims(), dave.device())).AccessToken
+		fb, _ := json.Marshal(map[string]string{"name": "2.f|a|b"})
+		var f struct {
+			ID string `json:"id"`
+		}
+		r := call(t, "POST", r1+"/api/folders", bearer(tok), fb)
+		r.json(t, &f)
+		mp := masterPasswordHash(masterKey(dave.password, dave.email, kdfIterations), dave.password)
+		pub := e.str(t, "SELECT public_key FROM users WHERE uuid = $1", dave.uuid)
+		rotation := func(name string) []byte {
+			body, _ := json.Marshal(map[string]any{
+				"oldMasterKeyAuthenticationHash": mp,
+				"accountUnlockData": map[string]any{"emergencyAccessUnlockData": []any{}, "organizationAccountRecoveryUnlockData": []any{},
+					"masterPasswordUnlockData": map[string]any{"kdfType": 0, "kdfIterations": kdfIterations, "email": dave.email,
+						"masterKeyAuthenticationHash": mp, "masterKeyEncryptedUserKey": "2.a|b|c"}},
+				"accountKeys": map[string]string{"userKeyEncryptedAccountPrivateKey": "2.a|b|c", "accountPublicKey": pub},
+				"accountData": map[string]any{"ciphers": []any{}, "sends": []any{},
+					"folders": []map[string]string{{"id": f.ID, "name": name}}},
+			})
+			return body
+		}
+		const path = "/api/accounts/key-management/rotate-user-account-keys"
+		akey := e.str(t, "SELECT akey FROM users WHERE uuid = $1", dave.uuid)
+		if r := call(t, "POST", r1+path, bearer(tok), rotation(strings.Repeat("a", 4097))); r.code != 400 ||
+			!strings.Contains(string(r.body), "folder name is limited") {
+			t.Fatalf("key rotation with a 4097-byte folder name: want the folder cap, got %d %s", r.code, r.body)
+		}
+		if e.str(t, "SELECT name FROM folders WHERE uuid = $1", f.ID) != "2.f|a|b" ||
+			e.str(t, "SELECT akey FROM users WHERE uuid = $1", dave.uuid) != akey {
+			t.Fatal("a refused key rotation changed the account")
+		}
+		// The control: the same rotation with an ordinary name goes through.
+		if r := call(t, "POST", r1+path, bearer(tok), rotation("2.g|a|b")); r.code != 200 {
+			t.Fatalf("key rotation with an ordinary folder name: %d %s", r.code, r.body)
 		}
 	})
 
