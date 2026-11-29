@@ -61,6 +61,17 @@ Two processes share one PostgreSQL database:
   The user holds the recovery secret offline, so the server never sees plaintext. There is
   no server escrow and no organisation-admin escrow: an administrator cannot recover a
   member's vault.
+  - **Forgotten master password.** When it saves a kit, the client also sends `recoveryAuth`:
+    32 bytes from HKDF-SHA256 over the kit secret and salt, info
+    `KyVault personal recovery auth v1`, with the current `masterPasswordHash` (`403`
+    without it, so a stolen session cannot enrol its own reset credential). The server keeps
+    only the proof's SHA-256.
+  - A signed-in user who opened the kit calls `POST /api/tenancy/recovery/personal/reset`
+    with `recoveryAuth`, `newMasterPasswordHash` and `key`: the unchanged user key, wrapped
+    with the new master key. It sets the new password, clears the hint, rotates the security
+    stamp and logs out every other session.
+  - A wrong proof gets `403`. A kit saved without a proof gets `409` until a new kit is saved.
+    The user key does not change, so the kit keeps working.
 
 ### Startup refuses to run multi-tenant without
 

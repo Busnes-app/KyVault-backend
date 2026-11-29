@@ -136,6 +136,7 @@ GET /api/tenancy/status
 PUT /api/tenancy/recovery/personal
 GET /api/tenancy/recovery/personal
 DELETE /api/tenancy/recovery/personal
+POST /api/tenancy/recovery/personal/reset
 GET /api/tenancy/export
 GET /api/settings/domains
 POST /api/settings/domains
