@@ -89,7 +89,8 @@ NOTIFY only makes it immediate for open sockets.
 
 In multi mode it is served only on its own listener, `TENANCY_INTERNAL_LISTEN`: a loopback
 or private IP literal and port (`10.0.0.5:8081`, `[fd00::5]:8081`; never `0.0.0.0`, `::` or a
-public address), on a port other than `ROCKET_PORT`. The public listener answers `404` for the
+public address), on a port other than `ROCKET_PORT`. It speaks plain HTTP, whatever
+`ROCKET_TLS` says for the public listener. The public listener answers `404` for the
 path. Point the worker's `VAULT_INTERNAL_API_URL` at it, and let only the worker reach it.
 
 Mounted at a fixed path (not under `DOMAIN`'s base path). Each call needs

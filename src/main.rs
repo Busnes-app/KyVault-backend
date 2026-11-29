@@ -785,6 +785,26 @@ async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error>
     Ok(())
 }
 
+/// The public config on the private address, in plain HTTP: ROCKET_TLS (and its mTLS)
+/// belongs to the public listener.
+fn internal_config(public: &rocket::Config, addr: std::net::SocketAddr) -> rocket::Config {
+    let mut config = public.clone();
+    config.address = addr.ip();
+    config.port = addr.port();
+    config.tls = None;
+    config
+}
+
+#[cfg(test)]
+#[test]
+fn internal_listener_drops_public_tls() {
+    let mut public = rocket::Config::default();
+    public.tls = Some(rocket::config::TlsConfig::from_paths("cert.pem", "key.pem"));
+    let config = internal_config(&public, "10.0.0.5:8081".parse().unwrap());
+    assert!(config.tls.is_none());
+    assert_eq!((config.address.to_string(), config.port), ("10.0.0.5".to_owned(), 8081));
+}
+
 /// The private management listener (`TENANCY_INTERNAL_LISTEN`), on its own port.
 async fn internal_rocket(public: &rocket::Config, pool: db::DbPool) -> Result<rocket::Rocket<rocket::Ignite>, Error> {
     let Some(addr) = CONFIG.tenancy_internal_listen().as_deref().and_then(tenancy::parse_internal_listen) else {
@@ -793,10 +813,7 @@ async fn internal_rocket(public: &rocket::Config, pool: db::DbPool) -> Result<ro
     if addr.port() == public.port {
         err!("`TENANCY_INTERNAL_LISTEN` must use its own port, not the public `ROCKET_PORT`");
     }
-    let mut config = public.clone();
-    config.address = addr.ip();
-    config.port = addr.port();
-    Ok(rocket::custom(config)
+    Ok(rocket::custom(internal_config(public, addr))
         .mount("/internal/tenancy/v1", api::internal_tenancy_routes())
         .manage(pool)
         .ignite()
