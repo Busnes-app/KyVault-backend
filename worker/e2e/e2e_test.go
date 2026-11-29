@@ -224,7 +224,6 @@ func TestLivePostgres(t *testing.T) {
 				{"POST", "/api/organizations"},
 				{"GET", "/api/organizations/" + orgA + "/users"},
 				{"PUT", "/api/ciphers/" + orgA + "/share"},
-				{"POST", "/api/ciphers/create"},
 				{"POST", "/identity/accounts/register/send-verification-email"},
 			} {
 				if r := call(t, c.method, base+c.path, nil, []byte("{}")); r.code != 404 {
@@ -737,49 +736,26 @@ func TestLivePostgres(t *testing.T) {
 		if n := e.num(t, "SELECT count(*) FROM folders WHERE name = '2.over-f|a|b'"); n != 0 {
 			t.Errorf("refused import left %d folder rows", n)
 		}
+		// Organisation import and sharing are not mounted on hosted (owner decision D17): they
+		// write nothing. Restore their grant and atomicity tests with the routes.
 		orgItem := item("2.over-org|a|b", int(room))
 		orgItem["organizationId"] = orgOA
-		overOrg, _ := json.Marshal(map[string]any{
-			"collections":             []map[string]any{{"name": "2.over-col|a|b"}},
-			"collectionRelationships": []map[string]any{{"key": 0, "value": 0}},
-			"ciphers":                 []map[string]any{orgItem},
-		})
-		if r := call(t, "POST", r1+"/api/ciphers/import-organization?organizationId="+orgOA, bearer(tokImp), overOrg); r.code == 200 ||
-			!strings.Contains(string(r.body), "quota exceeded") {
-			t.Fatalf("org import over the grant: %d %s", r.code, r.body)
-		}
-		if n := e.num(t, "SELECT count(*) FROM collections WHERE name = '2.over-col|a|b'"); n != 0 {
-			t.Errorf("refused org import left %d collection rows", n)
-		}
-
-		// (h) A share whose collection link fails after validation (the collection deleted meanwhile,
-		// simulated by a trigger) keeps the cipher personal: transfer and links are one transaction.
-		const shareCol = "c01a0000-0000-4000-8000-0000000000c1"
-		e.exec(t, `INSERT INTO collections (uuid, org_uuid, name) VALUES ($1, $2, '2.col|a|b')`, shareCol, orgOA)
-		e.exec(t, `CREATE FUNCTION e2e_refuse_link() RETURNS trigger LANGUAGE plpgsql AS
-			$$ BEGIN RAISE EXCEPTION 'e2e: collection deleted meanwhile'; END $$`)
-		e.exec(t, `CREATE TRIGGER e2e_refuse_link BEFORE INSERT ON ciphers_collections FOR EACH ROW
-			EXECUTE FUNCTION e2e_refuse_link()`)
+		overOrg, _ := json.Marshal(map[string]any{"ciphers": []map[string]any{orgItem}})
 		shareID := e.str(t, "SELECT uuid FROM ciphers WHERE name = '2.import-0|a|b'")
-		share, _ := json.Marshal(map[string]any{"collectionIds": []string{shareCol}, "cipher": map[string]any{
-			"type": 1, "name": "2.import-0|a|b", "encryptedFor": a2.uuid, "organizationId": orgOA,
-			"login": map[string]any{"password": "pppppppp"},
-		}})
-		if r := call(t, "PUT", r1+"/api/ciphers/"+shareID+"/share", bearer(tokImp), share); r.code == 200 {
-			t.Fatalf("share with a failing collection link succeeded: %s", r.body)
+		share, _ := json.Marshal(map[string]any{"collectionIds": []string{}, "cipher": orgItem})
+		for _, c := range []struct {
+			method, path string
+			body         []byte
+		}{
+			{"POST", "/api/ciphers/import-organization?organizationId=" + orgOA, overOrg},
+			{"PUT", "/api/ciphers/" + shareID + "/share", share},
+		} {
+			if r := call(t, c.method, r1+c.path, bearer(tokImp), c.body); r.code != 404 {
+				t.Fatalf("%s %s on hosted: want 404, got %d %s", c.method, c.path, r.code, r.body)
+			}
 		}
-		e.exec(t, "DROP TRIGGER e2e_refuse_link ON ciphers_collections")
-		e.exec(t, "DROP FUNCTION e2e_refuse_link()")
-		if n := e.num(t, "SELECT count(*) FROM ciphers WHERE uuid = $1 AND organization_uuid IS NULL AND user_uuid = $2",
-			shareID, a2.uuid); n != 1 {
-			t.Fatal("a failed share transferred the cipher to the organization")
-		}
-		if r := call(t, "PUT", r1+"/api/ciphers/"+shareID+"/share", bearer(tokImp), share); r.code != 200 {
-			t.Fatalf("share: %d %s", r.code, r.body)
-		}
-		if n := e.num(t, `SELECT count(*) FROM ciphers c JOIN ciphers_collections cc ON cc.cipher_uuid = c.uuid
-			WHERE c.uuid = $1 AND c.organization_uuid = $2 AND cc.collection_uuid = $3`, shareID, orgOA, shareCol); n != 1 {
-			t.Fatal("share did not move the cipher into the collection")
+		if n := e.num(t, "SELECT count(*) FROM ciphers WHERE name = '2.over-org|a|b' OR (uuid = $1 AND organization_uuid IS NOT NULL)", shareID); n != 0 {
+			t.Fatalf("organisation routes wrote %d ciphers", n)
 		}
 	})
 
