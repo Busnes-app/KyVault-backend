@@ -42,3 +42,7 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
   `GODEBUG=fips140=on go test -count=1 -v -run PQ ./...`. CI uses `worker/go.mod`'s Go version.
 
 # Child DOX Index
+
+## CI merge gate
+
+- The Rust build/test matrix and Worker tests run on every pull request so their check names can be required for the default branch.
