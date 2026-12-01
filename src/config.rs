@@ -34,6 +34,12 @@ static CONFIG_FILENAME: LazyLock<String> =
 
 pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 
+/// User-facing product name in mail, the default sender and client config.
+#[cfg(feature = "hosted")]
+pub const PRODUCT_NAME: &str = "Zentri.me Vault";
+#[cfg(not(feature = "hosted"))]
+pub const PRODUCT_NAME: &str = "Vaultwarden";
+
 pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
     std::thread::spawn(|| {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| {
@@ -672,7 +678,7 @@ make_config! {
         admin_token:            Pass,   true,   option;
 
         /// Invitation organization name |> Name shown in the invitation emails that don't come from a specific organization
-        invitation_org_name:    String, true,   def,    "Vaultwarden".to_owned();
+        invitation_org_name:    String, true,   def,    PRODUCT_NAME.to_owned();
 
         /// Events days retain |> Number of days to retain events stored in the database. If unset or 0, events are kept indefinitely.
         events_days_retain:     u16,    false,   option;
@@ -944,7 +950,7 @@ make_config! {
         /// From Address
         smtp_from:                     String, true,   def,     String::new();
         /// From Name
-        smtp_from_name:                String, true,   def,     "Vaultwarden".to_owned();
+        smtp_from_name:                String, true,   def,     PRODUCT_NAME.to_owned();
         /// Username
         smtp_username:                 String, true,   option;
         /// Password
@@ -1965,6 +1971,7 @@ where
     hb.register_helper("to_json", Box::new(to_json));
     hb.register_helper("webver", Box::new(webver));
     hb.register_helper("vwver", Box::new(vwver));
+    hb.register_helper("product_name", Box::new(product_name));
 
     macro_rules! reg {
         ($name:expr) => {{
@@ -2109,6 +2116,7 @@ static VW_VERSION: LazyLock<semver::Version> = LazyLock::new(|| {
 handlebars::handlebars_helper!(webver: | web_vault_version: String |
     semver::VersionReq::parse(&web_vault_version).expect("Invalid web-vault version compare string").matches(&WEB_VAULT_VERSION)
 );
+handlebars::handlebars_helper!(product_name: | | PRODUCT_NAME);
 handlebars::handlebars_helper!(vwver: | vw_version: String |
     semver::VersionReq::parse(&vw_version).expect("Invalid Vaultwarden version compare string").matches(&VW_VERSION)
 );
@@ -2164,6 +2172,28 @@ mod tests {
         cfg.icon_service = "duckduckgo".to_owned();
         cfg.allowed_connect_src = "https://kyvault-attachments.s3.eu-central-1.amazonaws.com".to_owned();
         cfg
+    }
+
+    #[test]
+    fn mail_and_sender_use_the_build_product_name() {
+        let name = if cfg!(feature = "hosted") {
+            "Zentri.me Vault"
+        } else {
+            "Vaultwarden"
+        };
+        assert_eq!(PRODUCT_NAME, name);
+        let cfg = ConfigBuilder::default().build();
+        assert_eq!((cfg.smtp_from_name.as_str(), cfg.invitation_org_name.as_str()), (name, name));
+
+        let empty = std::env::temp_dir().join("kyvault-no-user-templates");
+        std::fs::create_dir_all(&empty).unwrap();
+        let hb = load_templates(&empty);
+        let data = serde_json::json!({ "token": "123456", "img_src": "https://vault.test/" });
+        let text = hb.render("email/twofactor_email", &data).unwrap();
+        assert!(text.starts_with(&format!("{name} Login Verification Code\n")), "{text}");
+        let html = hb.render("email/twofactor_email.html", &data).unwrap();
+        assert!(html.contains(&format!("<title>{name}</title>")), "{html}");
+        assert!(html.contains(&format!("logging in with {name}.")), "{html}");
     }
 
     #[test]
