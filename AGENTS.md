@@ -26,7 +26,7 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
   Public images get features only from Cargo defaults, `Dockerfile`, `docker/` and
   publishing workflows; `scripts/check-public-image-features.sh` refuses either
   feature there and `scripts/test-check-public-image-features.sh` proves it.
-- User-facing product name comes from `config::PRODUCT_NAME`: "Zentri.me Vault" with
+- User-facing product name comes from `config::PRODUCT_NAME`: "Krotri Vault" with
   `hosted`, "Vaultwarden" otherwise. Mail templates use `{{product_name}}`; it also sets
   the `SMTP_FROM_NAME` and `INVITATION_ORG_NAME` defaults. Explicit env values still win.
 

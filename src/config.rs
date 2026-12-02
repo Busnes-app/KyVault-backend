@@ -36,7 +36,7 @@ pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 
 /// User-facing product name in mail, the default sender and client config.
 #[cfg(feature = "hosted")]
-pub const PRODUCT_NAME: &str = "Zentri.me Vault";
+pub const PRODUCT_NAME: &str = "Krotri Vault";
 #[cfg(not(feature = "hosted"))]
 pub const PRODUCT_NAME: &str = "Vaultwarden";
 
@@ -2177,7 +2177,7 @@ mod tests {
     #[test]
     fn mail_and_sender_use_the_build_product_name() {
         let name = if cfg!(feature = "hosted") {
-            "Zentri.me Vault"
+            "Krotri Vault"
         } else {
             "Vaultwarden"
         };
