@@ -302,6 +302,7 @@ pub static STATIC_FILES: LazyLock<HashMap<&'static str, StaticFile>> = LazyLock:
         ("hibp.png", ContentType::PNG, &include_bytes!("../static/images/hibp.png")[..]),
         ("vaultwarden-icon.png", ContentType::PNG, &include_bytes!("../static/images/vaultwarden-icon.png")[..]),
         ("vaultwarden-favicon.png", ContentType::PNG, &include_bytes!("../static/images/vaultwarden-favicon.png")[..]),
+        ("kyvault-mark.svg", ContentType::SVG, &include_bytes!("../static/images/kyvault-mark.svg")[..]),
         ("404.css", ContentType::CSS, &include_bytes!("../static/scripts/404.css")[..]),
         ("admin.css", ContentType::CSS, &include_bytes!("../static/scripts/admin.css")[..]),
         ("admin.js", ContentType::JavaScript, &include_bytes!("../static/scripts/admin.js")[..]),

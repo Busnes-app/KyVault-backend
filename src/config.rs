@@ -34,11 +34,17 @@ static CONFIG_FILENAME: LazyLock<String> =
 
 pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 
-/// User-facing product name in mail, the default sender and client config.
+/// User-facing product name in mail, the default sender, error pages and client config, and the
+/// one-line operator footer: ky-ui 0.19.0 `src/static/brand/brand-krotri.json` with `hosted`
+/// (Krotri), `brand.json` otherwise (Ky). A test fails if they drift.
 #[cfg(feature = "hosted")]
 pub const PRODUCT_NAME: &str = "Krotri Vault";
 #[cfg(not(feature = "hosted"))]
-pub const PRODUCT_NAME: &str = "Vaultwarden";
+pub const PRODUCT_NAME: &str = "KyVault";
+#[cfg(feature = "hosted")]
+pub const OPERATOR_LINE: &str = "Krotri is operated by busnes.app\u{a0}LLC. Built on Ky\u{a0}Technologies.";
+#[cfg(not(feature = "hosted"))]
+pub const OPERATOR_LINE: &str = "Built on Ky Technologies.";
 
 // A hosted build serves only its compiled-in issuers; kye2e serves only `.test` ones.
 #[cfg(all(feature = "hosted", feature = "kye2e"))]
@@ -1987,6 +1993,7 @@ where
     hb.register_helper("webver", Box::new(webver));
     hb.register_helper("vwver", Box::new(vwver));
     hb.register_helper("product_name", Box::new(product_name));
+    hb.register_helper("operator_line", Box::new(operator_line));
 
     macro_rules! reg {
         ($name:expr) => {{
@@ -2132,6 +2139,7 @@ handlebars::handlebars_helper!(webver: | web_vault_version: String |
     semver::VersionReq::parse(&web_vault_version).expect("Invalid web-vault version compare string").matches(&WEB_VAULT_VERSION)
 );
 handlebars::handlebars_helper!(product_name: | | PRODUCT_NAME);
+handlebars::handlebars_helper!(operator_line: | | OPERATOR_LINE);
 handlebars::handlebars_helper!(vwver: | vw_version: String |
     semver::VersionReq::parse(&vw_version).expect("Invalid Vaultwarden version compare string").matches(&VW_VERSION)
 );
@@ -2195,11 +2203,34 @@ mod tests {
     }
 
     #[test]
-    fn mail_and_sender_use_the_build_product_name() {
-        let name = if cfg!(feature = "hosted") {
-            "Krotri Vault"
+    fn brand_matches_ky_ui() {
+        // ky-ui 0.19.0 src/brand.json and src/brand-krotri.json, unchanged.
+        let ky = include_str!("static/brand/brand.json");
+        let krotri = include_str!("static/brand/brand-krotri.json");
+        assert_eq!(
+            [crate::crypto::sha256_hex(ky.as_bytes()), crate::crypto::sha256_hex(krotri.as_bytes())],
+            [
+                "4c48c9db47e9ecae3b1be31c56da629caa6d66edd906f0aae1bac9e6bc8f78a7",
+                "386e678f88380002f2f48783ab9fa89e71c4d433d73b89629637a16f0a8a3c90",
+            ],
+            "refresh src/static/brand from ky-ui"
+        );
+        let own: serde_json::Value = serde_json::from_str(if cfg!(feature = "hosted") {
+            krotri
         } else {
-            "Vaultwarden"
+            ky
+        })
+        .unwrap();
+        assert_eq!(PRODUCT_NAME, own["products"]["kyvault"]["name"]);
+        assert_eq!(OPERATOR_LINE, own["strings"]["operatorLine"]);
+    }
+
+    #[test]
+    fn mail_and_sender_use_the_build_product_name() {
+        let (name, other) = if cfg!(feature = "hosted") {
+            ("Krotri Vault", "KyVault")
+        } else {
+            ("KyVault", "Krotri")
         };
         assert_eq!(PRODUCT_NAME, name);
         let cfg = ConfigBuilder::default().build();
@@ -2214,6 +2245,17 @@ mod tests {
         let html = hb.render("email/twofactor_email.html", &data).unwrap();
         assert!(html.contains(&format!("<title>{name}</title>")), "{html}");
         assert!(html.contains(&format!("logging in with {name}.")), "{html}");
+        // The operator line replaces upstream's GitHub link, and a text wordmark its logo.
+        assert!(text.trim_end().ends_with(OPERATOR_LINE), "{text}");
+        assert!(html.contains(OPERATOR_LINE), "{html}");
+        let page = hb.render("404", &serde_json::json!({ "urlpath": "" })).unwrap();
+        assert!(page.contains(&format!("<title>Page not found | {name}</title>")), "{page}");
+        assert!(page.contains(OPERATOR_LINE), "{page}");
+        for rendered in [&text, &html, &page] {
+            for gone in ["Vaultwarden", "dani-garcia", "logo-gray.png", "mail-github.png", other] {
+                assert!(!rendered.contains(gone), "{gone} in {rendered}");
+            }
+        }
     }
 
     #[test]

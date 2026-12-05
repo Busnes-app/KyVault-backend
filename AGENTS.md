@@ -29,7 +29,8 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
   publishing workflows; `scripts/check-public-image-features.sh` refuses either
   feature there and `scripts/test-check-public-image-features.sh` proves it.
 - User-facing product name comes from `config::PRODUCT_NAME`: "Krotri Vault" with
-  `hosted`, "Vaultwarden" otherwise. Mail templates use `{{product_name}}`; it also sets
+  `hosted`, "KyVault" otherwise (ky-ui `src/static/brand`, drift-tested), with the matching
+  `OPERATOR_LINE`. Mail and the 404 page use `{{product_name}}` and `{{operator_line}}`; it also sets
   the `SMTP_FROM_NAME` and `INVITATION_ORG_NAME` defaults. Explicit env values still win.
 
 # Work Guidance
