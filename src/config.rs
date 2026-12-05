@@ -35,15 +35,15 @@ static CONFIG_FILENAME: LazyLock<String> =
 pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 
 /// User-facing product name in mail, the default sender, error pages and client config, and the
-/// one-line operator footer: ky-ui 0.19.0 `src/static/brand/brand-krotri.json` with `hosted`
+/// one-line operator footer: ky-ui 0.19.1 `src/static/brand/brand-krotri.json` with `hosted`
 /// (Krotri), `brand.json` otherwise (Ky). A test fails if they drift.
 #[cfg(feature = "hosted")]
 pub const PRODUCT_NAME: &str = "Krotri Vault";
 #[cfg(not(feature = "hosted"))]
 pub const PRODUCT_NAME: &str = "KyVault";
-// The no-break spaces are ky-ui's own (brand-krotri.json has U+00A0 there, byte for byte).
+// The no-break space is ky-ui's own (brand-krotri.json has U+00A0 there, byte for byte).
 #[cfg(feature = "hosted")]
-pub const OPERATOR_LINE: &str = "Krotri is operated by busnes.app\u{a0}LLC. Built on Ky\u{a0}Technologies.";
+pub const OPERATOR_LINE: &str = "Krotri, built on Ky\u{a0}Technologies.";
 #[cfg(not(feature = "hosted"))]
 pub const OPERATOR_LINE: &str = "Built on Ky Technologies.";
 
@@ -2205,14 +2205,14 @@ mod tests {
 
     #[test]
     fn brand_matches_ky_ui() {
-        // ky-ui 0.19.0 src/brand.json and src/brand-krotri.json, unchanged.
+        // ky-ui 0.19.1 src/brand.json and src/brand-krotri.json, unchanged.
         let ky = include_str!("static/brand/brand.json");
         let krotri = include_str!("static/brand/brand-krotri.json");
         assert_eq!(
             [crate::crypto::sha256_hex(ky.as_bytes()), crate::crypto::sha256_hex(krotri.as_bytes())],
             [
                 "4c48c9db47e9ecae3b1be31c56da629caa6d66edd906f0aae1bac9e6bc8f78a7",
-                "386e678f88380002f2f48783ab9fa89e71c4d433d73b89629637a16f0a8a3c90",
+                "a8371c12ad444aeffb67dde97fb8285e927d24e084fd62413b97f6203de2397e",
             ],
             "refresh src/static/brand from ky-ui"
         );
