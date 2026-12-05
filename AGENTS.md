@@ -22,7 +22,9 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
 
 - `TENANCY_MODE=multi` starts only with the `hosted` feature (private hosted image:
   `docker build --build-arg DB=postgresql,s3,hosted .`) or the test-only `kye2e`
-  feature (`.test` issuers only). Never push a hosted image to a public registry.
+  feature (`.test` issuers only). `hosted` accepts only the `HOSTED_ISSUERS` in
+  `src/config.rs`, matching ky-kubernetes `docs/HOSTED-BUILD.md`; the two features never
+  compile together. Never push a hosted image to a public registry.
   Public images get features only from Cargo defaults, `Dockerfile`, `docker/` and
   publishing workflows; `scripts/check-public-image-features.sh` refuses either
   feature there and `scripts/test-check-public-image-features.sh` proves it.

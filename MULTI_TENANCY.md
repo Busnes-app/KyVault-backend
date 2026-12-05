@@ -92,8 +92,10 @@ Two processes share one PostgreSQL database:
 
 ### Startup refuses to run multi-tenant without
 
-A build compiled with the private `hosted` Cargo feature, or the test-only `kye2e` feature,
-which also needs an `SSO_AUTHORITY` host ending with `.test`. Public builds enable neither
+A build compiled with the private `hosted` Cargo feature, whose `SSO_AUTHORITY` must be exactly
+`https://id.krotri.app` or `https://id.staging.krotri.app` (compiled in), or the test-only `kye2e`
+feature, which needs an `SSO_AUTHORITY` host ending with `.test`. The two features do not compile
+together. Public builds enable neither
 and refuse `TENANCY_MODE=multi` outright. Also an `https://` `SSO_AUTHORITY`, `KY_CELLS` (1–32 unique valid cell slugs `^[a-z][a-z0-9-]{1,31}$`, the grammar KyIdentity uses), `SSO_ENABLED=true`
 and `SSO_ONLY=true`, `SIGNUPS_ALLOWED=false`, an unset `ADMIN_TOKEN`, a PostgreSQL
 `DATABASE_URL`, an `s3://` `ATTACHMENTS_FOLDER`, `TENANCY_INTERNAL_API_SECRET` of at least
