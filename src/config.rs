@@ -41,6 +41,7 @@ pub static SKIP_CONFIG_VALIDATION: AtomicBool = AtomicBool::new(false);
 pub const PRODUCT_NAME: &str = "Krotri Vault";
 #[cfg(not(feature = "hosted"))]
 pub const PRODUCT_NAME: &str = "KyVault";
+// The no-break spaces are ky-ui's own (brand-krotri.json has U+00A0 there, byte for byte).
 #[cfg(feature = "hosted")]
 pub const OPERATOR_LINE: &str = "Krotri is operated by busnes.app\u{a0}LLC. Built on Ky\u{a0}Technologies.";
 #[cfg(not(feature = "hosted"))]
