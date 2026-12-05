@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "brand": "ky",
+  "suite": "Ky",
+  "defaultTheme": "system",
+  "operator": "",
+  "technology": "Ky Technologies",
+  "site": "",
+  "strings": {
+    "operatorLine": "Built on Ky Technologies.",
+    "technologyLine": "Built on Ky Technologies.",
+    "encryptedMailSubject": "[Encrypted] Email Sent by KyPost"
+  },
+  "products": {
+    "kypost": { "name": "KyPost", "short": "KyPost", "launcherLabel": "KyPost", "legacy": [] },
+    "kydrive": { "name": "KyDrive", "short": "KyDrive", "launcherLabel": "KyDrive", "legacy": [] },
+    "kycalendar": { "name": "KyCalendar", "short": "KyCalendar", "launcherLabel": "KyCalendar", "legacy": [] },
+    "kynotes": { "name": "KyNotes", "short": "KyNotes", "launcherLabel": "KyNotes", "legacy": [] },
+    "kymessage": { "name": "KyMessages", "short": "KyMessages", "launcherLabel": "KyMessages", "legacy": ["KyMessage"] },
+    "kyvault": { "name": "KyVault", "short": "KyVault", "launcherLabel": "KyVault", "legacy": ["Vaultwarden", "Bitwarden"] },
+    "kyidentity": { "name": "KyIdentity", "short": "KyIdentity", "launcherLabel": "KyIdentity", "legacy": ["KySignOn"] },
+    "kyverify": { "name": "KyVerify", "short": "KyVerify", "launcherLabel": "KyVerify", "legacy": ["Zentri Guard"] },
+    "kyauth": { "name": "KyAuth", "short": "KyAuth", "launcherLabel": "KyAuth", "legacy": [] },
+    "kyvault-extension": { "name": "KyVault", "short": "KyVault", "launcherLabel": "KyVault", "legacy": [] }
+  }
+}
