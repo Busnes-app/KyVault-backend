@@ -40,6 +40,15 @@ pub const PRODUCT_NAME: &str = "Krotri Vault";
 #[cfg(not(feature = "hosted"))]
 pub const PRODUCT_NAME: &str = "Vaultwarden";
 
+// A hosted build serves only its compiled-in issuers; kye2e serves only `.test` ones.
+#[cfg(all(feature = "hosted", feature = "kye2e"))]
+compile_error!("the `hosted` and `kye2e` features cannot be built together");
+
+/// The only `SSO_AUTHORITY` values a hosted build accepts (ky-kubernetes docs/HOSTED-BUILD.md):
+/// production and the qualification cell. Exact strings: no case, port, path or suffix variants.
+#[cfg(feature = "hosted")]
+const HOSTED_ISSUERS: [&str; 2] = ["https://id.krotri.app", "https://id.staging.krotri.app"];
+
 pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
     std::thread::spawn(|| {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| {
@@ -1206,7 +1215,13 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
                 if !cfg.sso_enabled || !cfg.sso_only {
                     err!("`SSO_ENABLED=true` and `SSO_ONLY=true` are required when `TENANCY_MODE=multi`");
                 }
-                // kye2e stays test-only, even when built together with hosted.
+                #[cfg(feature = "hosted")]
+                if !HOSTED_ISSUERS.contains(&cfg.sso_authority.as_str()) {
+                    err!(format!(
+                        "This is a hosted build: `SSO_AUTHORITY` must be exactly {}",
+                        HOSTED_ISSUERS.join(" or ")
+                    ));
+                }
                 #[cfg(feature = "kye2e")]
                 if !is_kye2e_test_issuer(&cfg.sso_authority) {
                     err!(
@@ -2158,7 +2173,12 @@ mod tests {
         cfg.sso_only = true;
         cfg.sso_client_id = "kyvault-client".to_owned();
         cfg.sso_client_secret = "kyvault-secret".to_owned();
-        cfg.sso_authority = "https://kyidentity.test".to_owned();
+        cfg.sso_authority = if cfg!(feature = "hosted") {
+            "https://id.krotri.app"
+        } else {
+            "https://kyidentity.test"
+        }
+        .to_owned();
         cfg.signups_allowed = false;
         cfg.admin_token = None;
         cfg.disable_admin_token = false;
@@ -2297,12 +2317,51 @@ mod tests {
         assert!(err.to_string().contains("ADMIN_TOKEN"), "unexpected error: {err}");
     }
 
-    #[cfg(all(postgresql, feature = "hosted", not(feature = "kye2e")))]
+    #[cfg(all(postgresql, feature = "hosted"))]
     #[test]
-    fn multi_tenant_accepts_real_issuer_under_hosted() {
-        let mut cfg = valid_multi_tenant_config();
-        cfg.sso_authority = "https://id.busnes.app".to_owned();
-        assert!(validate_config(&cfg, false).is_ok());
+    fn hosted_accepts_only_the_krotri_issuers() {
+        for issuer in HOSTED_ISSUERS {
+            let mut cfg = valid_multi_tenant_config();
+            cfg.sso_authority = issuer.to_owned();
+            assert!(validate_config(&cfg, false).is_ok(), "{issuer} must be accepted");
+        }
+        for bad_issuer in [
+            "https://id.busnes.app",
+            "https://id.zentri.me",
+            "https://id.staging.zentri.me",
+            "https://kyidentity.test",
+            "https://id.krotri.test",
+            "http://id.krotri.app",
+            "https://ID.KROTRI.APP",
+            "https://id.Krotri.app",
+            "https://id.krotri.app.",
+            "https://id.krotri.app/",
+            "https://id.krotri.app/realm",
+            "https://id.krotri.app?x=1",
+            "https://id.krotri.app#x",
+            "https://id.krotri.app:443",
+            "https://id.krotri.app:8443",
+            "https://user@id.krotri.app",
+            "https://id.krotri.app@evil.com",
+            "https://krotri.app",
+            "https://evil.id.krotri.app",
+            "https://id.krotri.app.evil.com",
+            "https://id-krotri.app",
+            " https://id.krotri.app",
+            "https://id.krotri.app ",
+        ] {
+            let mut cfg = valid_multi_tenant_config();
+            cfg.sso_authority = bad_issuer.to_owned();
+            let Err(err) = validate_config(&cfg, false) else {
+                panic!("{bad_issuer:?} must be refused under hosted");
+            };
+            assert!(
+                err.to_string().contains(
+                    "hosted build: `SSO_AUTHORITY` must be exactly https://id.krotri.app or https://id.staging.krotri.app"
+                ),
+                "unexpected error for {bad_issuer:?}: {err}"
+            );
+        }
     }
 
     #[cfg(all(postgresql, any(feature = "hosted", feature = "kye2e")))]
