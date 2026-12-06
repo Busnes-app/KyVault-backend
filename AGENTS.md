@@ -31,8 +31,9 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
   feature there and `scripts/test-check-public-image-features.sh` proves it.
 - `docker/Dockerfile.debian` pins its Debian images by digest and apt to one
   `debian_snapshot` (`docker/DockerSettings.yaml`); edit `Dockerfile.j2`, then `make` in `docker/`.
-  `publish-main.yml` pushes `ghcr.io/busnes-app/kyvault-backend:<full sha>` once per green main
-  commit and attests it; ky-kubernetes verifies that signer workflow, so keep its path.
+  `publish-main.yml` pushes `ghcr.io/busnes-app/kyvault-backend:<full sha>` once for each main
+  commit that is still main's head when its Build passes (superseded commits get no image) and
+  attests it; ky-kubernetes verifies that signer workflow, so keep its path.
 - User-facing product name comes from `config::PRODUCT_NAME`: "Krotri Vault" with
   `hosted`, "KyVault" otherwise (ky-ui `src/static/brand`, drift-tested), with the matching
   `OPERATOR_LINE`. Mail and the 404 page use `{{product_name}}` and `{{operator_line}}`; it also sets

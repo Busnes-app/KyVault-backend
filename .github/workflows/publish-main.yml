@@ -5,6 +5,9 @@ name: Publish main image
 # never by the push itself, so no image exists for a commit whose tests failed.
 # ky-kubernetes docs/HOSTED-BUILD.md verifies this attestation (workflow, ref, commit) before
 # it builds on the image, so the signer workflow path below is part of that contract.
+# Only a commit that is still main's head when its Build passes is published: a newer push
+# cancels the older Build run (build.yml concurrency), and the gate skips a superseded commit.
+# The private pipeline builds published commits only, so it takes main's latest image.
 # workflow_run is safe here: only push runs on main are accepted (job `if:` and the gate), and
 # the checkout is main's head, never code or refs from a pull request.
 on:
