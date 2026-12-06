@@ -8,13 +8,20 @@ xx_image_digest: "sha256:40fe21f44bb8cddf1eb1226db190d0a984118f62ee02a91b77d9944
 # The `rust_version` variable is extracted from `rust-toolchain.toml`
 # rust_version: x.yy.z # Rust version to be used
 debian_version: trixie # Debian release name to be used
+# Debian images and apt are pinned so a build is repeatable. Update the digests together with
+# rust-toolchain.toml (`docker buildx imagetools inspect <image>`, the index digest), and
+# `debian_snapshot` to a snapshot.debian.org timestamp; the apt versions in Dockerfile.j2 come
+# from that snapshot.
+rust_image_digest: "sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7"
+debian_image_digest: "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+debian_snapshot: "20261123T000000Z"
 alpine_version: "3.24" # Alpine version to be used
 # For which platforms/architectures will we try to build images
 platforms: ["linux/amd64", "linux/arm64", "linux/arm/v7", "linux/arm/v6"]
 # Determine the build images per OS/Arch
 build_stage_image:
   debian:
-    image: "docker.io/library/rust:{{rust_version}}-slim-{{debian_version}}"
+    image: "docker.io/library/rust:{{rust_version}}-slim-{{debian_version}}@{{rust_image_digest}}"
     platform: "$BUILDPLATFORM"
   alpine:
     image: "build_${TARGETARCH}${TARGETVARIANT}"
@@ -25,5 +32,5 @@ build_stage_image:
       armv6: "ghcr.io/blackdex/rust-musl:arm-musleabi-stable-{{rust_version}}"
 # The final image which will be used to distribute the container images
 runtime_stage_image:
-  debian: "docker.io/library/debian:{{debian_version}}-slim"
+  debian: "docker.io/library/debian:{{debian_version}}-slim@{{debian_image_digest}}"
   alpine: "docker.io/library/alpine:{{alpine_version}}"

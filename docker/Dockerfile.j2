@@ -27,6 +27,25 @@
 #     $ docker image inspect --format "{{ '{{' }}.RepoTags}}" docker.io/vaultwarden/web-vault@{{ vault_image_digest }}
 #     [docker.io/vaultwarden/web-vault:{{ vault_version | replace('+', '_') }}]
 #
+{% macro apt_snapshot() -%}
+# Pin apt to one snapshot.debian.org date (`debian_snapshot` in DockerSettings.yaml)
+RUN cp /etc/apt/sources.list.d/debian.sources /etc/apt/debian.sources.dist && \
+    printf '%s\n' \
+        'Types: deb' \
+        'URIs: http://snapshot.debian.org/archive/debian/{{ debian_snapshot }}' \
+        'Suites: {{ debian_version }} {{ debian_version }}-updates' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+        '' \
+        'Types: deb' \
+        'URIs: http://snapshot.debian.org/archive/debian-security/{{ debian_snapshot }}' \
+        'Suites: {{ debian_version }}-security' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+        > /etc/apt/sources.list.d/debian.sources && \
+    printf '%s\n' 'Acquire::Check-Valid-Until "false";' 'Acquire::Retries "5";' \
+        > /etc/apt/apt.conf.d/99snapshot
+{%- endmacro %}
 {% macro xx_cargo_config() -%}
 # Configure xx-cargo for target pkg-config and Debian transitive library lookup
     # https://github.com/tonistiigi/xx/pull/108#issuecomment-3700635977
@@ -63,7 +82,7 @@ FROM --platform=$BUILDPLATFORM {{ build_stage_image[base].arch_image[arch] }} AS
 
 ########################## BUILD IMAGE ##########################
 # hadolint ignore=DL3006
-FROM --platform=$BUILDPLATFORM {{ build_stage_image[base].image }} AS build
+FROM --platform=$BUILDPLATFORM {{ build_stage_image[base].image }} AS {{ "toolchain" if base == "debian" else "build" }}
 {% if base == "debian" %}
 # hadolint ignore=DL3067
 COPY --from=xx / /
@@ -88,15 +107,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
 {%- endif %}
 
 {% if base == "debian" %}
+{{ apt_snapshot() }}
+
 # Install clang && xx-c-essentials to get `xx-cargo` working
 # Install pkg-config to allow amd64 builds to find all libraries
 # Install git so build.rs can determine the correct version
 # Install the libc cross packages based upon the debian-arch
+# xx-apt-get cannot take `pkg=version`; the snapshot pins those packages.
 RUN apt-get update && \
     apt-get install -y \
         --no-install-recommends \
-        clang \
-        git && \
+        clang=1:19.0-63 \
+        git=1:2.47.3-0+deb13u1 && \
     xx-apt-get install -y \
         --no-install-recommends \
         libpq-dev \
@@ -107,14 +129,30 @@ RUN apt-get update && \
         zlib1g-dev \
         xx-c-essentials && \
     # Run xx-cargo early, since it sometimes seems to break when run at a later stage
-    echo "export CARGO_TARGET=$(xx-cargo --print-target-triple)" >> /env-cargo
+    echo "export CARGO_TARGET=$(xx-cargo --print-target-triple)" >> /env-cargo && \
+    rm -rf /var/lib/apt/lists/*
 {% endif %}
 
 # Create CARGO_HOME folder and don't download rust docs
 RUN mkdir -pv "${CARGO_HOME}" && \
     rustup set profile minimal
 
-# Creates a dummy project used to grab dependencies
+{% if base == "debian" %}
+######################## OFFLINE COMPILE INPUTS ########################
+# The toolchain, the pinned packages, the source at /app and every locked crate, so
+# scripts/hosted-compile.sh can compile with `--network none` (ky-kubernetes
+# docs/HOSTED-BUILD.md). The public image never builds this stage.
+FROM toolchain AS hosted-deps
+WORKDIR /app
+COPY . .
+RUN cargo fetch --locked
+
+FROM toolchain AS build
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG TARGETPLATFORM
+
+{% endif %}# Creates a dummy project used to grab dependencies
 RUN USER=root cargo new --bin /app
 WORKDIR /app
 
@@ -205,18 +243,25 @@ ENV ROCKET_PROFILE="release" \
     SSL_CERT_DIR=/etc/ssl/certs
 {% endif %}
 
+{% if base == "debian" %}
+{{ apt_snapshot() }}
+
+{% endif %}
 # Create data folder and Install needed libraries
 RUN mkdir /data && \
 {% if base == "debian" %}
     apt-get update && apt-get install -y \
         --no-install-recommends \
-        ca-certificates \
-        curl \
-        libmariadb3 \
-        libpq5 \
-        openssl && \
+        ca-certificates=20250419+deb13u1 \
+        curl=8.14.1-2+deb13u7 \
+        libmariadb3=1:11.8.9+ds-0+deb13u1 \
+        libpq5=17.12-0+deb13u1 \
+        openssl=3.5.9-1~deb13u1 && \
     apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    # Ship the image's own apt sources, so `apt-get` in a container behaves as before
+    mv /etc/apt/debian.sources.dist /etc/apt/sources.list.d/debian.sources && \
+    rm /etc/apt/apt.conf.d/99snapshot
 {% elif base == "alpine" %}
     apk --no-cache add \
         ca-certificates \
