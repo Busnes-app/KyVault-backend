@@ -36,7 +36,7 @@ FROM --platform=linux/amd64 docker.io/tonistiigi/xx@sha256:40fe21f44bb8cddf1eb12
 
 ########################## BUILD IMAGE ##########################
 # hadolint ignore=DL3006
-FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.99.1-slim-trixie AS build
+FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS toolchain
 # hadolint ignore=DL3067
 COPY --from=xx / /
 ARG TARGETARCH
@@ -52,15 +52,33 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TERM=xterm-256color \
     CARGO_HOME="/root/.cargo" \
     USER="root"
+# Pin apt to one snapshot.debian.org date (`debian_snapshot` in DockerSettings.yaml)
+RUN printf '%s\n' \
+        'Types: deb' \
+        'URIs: http://snapshot.debian.org/archive/debian/20261123T000000Z' \
+        'Suites: trixie trixie-updates' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+        '' \
+        'Types: deb' \
+        'URIs: http://snapshot.debian.org/archive/debian-security/20261123T000000Z' \
+        'Suites: trixie-security' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+        > /etc/apt/sources.list.d/debian.sources && \
+    printf '%s\n' 'Acquire::Check-Valid-Until "false";' 'Acquire::Retries "5";' \
+        > /etc/apt/apt.conf.d/99snapshot
+
 # Install clang && xx-c-essentials to get `xx-cargo` working
 # Install pkg-config to allow amd64 builds to find all libraries
 # Install git so build.rs can determine the correct version
 # Install the libc cross packages based upon the debian-arch
+# xx-apt-get cannot take `pkg=version`; the snapshot pins those packages.
 RUN apt-get update && \
     apt-get install -y \
         --no-install-recommends \
-        clang \
-        git && \
+        clang=1:19.0-63 \
+        git=1:2.47.3-0+deb13u1 && \
     xx-apt-get install -y \
         --no-install-recommends \
         libpq-dev \
@@ -71,11 +89,26 @@ RUN apt-get update && \
         zlib1g-dev \
         xx-c-essentials && \
     # Run xx-cargo early, since it sometimes seems to break when run at a later stage
-    echo "export CARGO_TARGET=$(xx-cargo --print-target-triple)" >> /env-cargo
+    echo "export CARGO_TARGET=$(xx-cargo --print-target-triple)" >> /env-cargo && \
+    rm -rf /var/lib/apt/lists/*
 
 # Create CARGO_HOME folder and don't download rust docs
 RUN mkdir -pv "${CARGO_HOME}" && \
     rustup set profile minimal
+
+######################## OFFLINE COMPILE INPUTS ########################
+# The toolchain, the pinned packages, the source at /app and every locked crate, so
+# scripts/hosted-compile.sh can compile with `--network none` (ky-kubernetes
+# docs/HOSTED-BUILD.md). The public image never builds this stage.
+FROM toolchain AS hosted-deps
+WORKDIR /app
+COPY . .
+RUN cargo fetch --locked
+
+FROM toolchain AS build
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG TARGETPLATFORM
 
 # Creates a dummy project used to grab dependencies
 RUN USER=root cargo new --bin /app
@@ -167,22 +200,39 @@ RUN . /env-cargo && \
 #
 # We need to add `--platform` here, because of a podman bug: https://github.com/containers/buildah/issues/4742
 # hadolint ignore=DL3065
-FROM --platform=$TARGETPLATFORM docker.io/library/debian:trixie-slim
+FROM --platform=$TARGETPLATFORM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 ENV ROCKET_PROFILE="release" \
     ROCKET_ADDRESS=0.0.0.0 \
     ROCKET_PORT=80 \
     DEBIAN_FRONTEND=noninteractive
 
+# Pin apt to one snapshot.debian.org date (`debian_snapshot` in DockerSettings.yaml)
+RUN printf '%s\n' \
+        'Types: deb' \
+        'URIs: http://snapshot.debian.org/archive/debian/20261123T000000Z' \
+        'Suites: trixie trixie-updates' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+        '' \
+        'Types: deb' \
+        'URIs: http://snapshot.debian.org/archive/debian-security/20261123T000000Z' \
+        'Suites: trixie-security' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+        > /etc/apt/sources.list.d/debian.sources && \
+    printf '%s\n' 'Acquire::Check-Valid-Until "false";' 'Acquire::Retries "5";' \
+        > /etc/apt/apt.conf.d/99snapshot
+
 # Create data folder and Install needed libraries
 RUN mkdir /data && \
     apt-get update && apt-get install -y \
         --no-install-recommends \
-        ca-certificates \
-        curl \
-        libmariadb3 \
-        libpq5 \
-        openssl && \
+        ca-certificates=20250419+deb13u1 \
+        curl=8.14.1-2+deb13u7 \
+        libmariadb3=1:11.8.9+ds-0+deb13u1 \
+        libpq5=17.12-0+deb13u1 \
+        openssl=3.5.9-1~deb13u1 && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 

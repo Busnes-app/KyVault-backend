@@ -1,0 +1,174 @@
+name: Publish main image
+
+# Publishes the public image ghcr.io/busnes-app/kyvault-backend:<full commit sha>, with
+# provenance, after build.yml passes for a push to main. Triggered by that run finishing,
+# never by the push itself, so no image exists for a commit whose tests failed.
+# ky-kubernetes docs/HOSTED-BUILD.md verifies this attestation (workflow, ref, commit) before
+# it builds on the image, so the signer workflow path below is part of that contract.
+# workflow_run is safe here: only push runs on main are accepted (job `if:` and the gate), and
+# the checkout is main's head, never code or refs from a pull request.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Build]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: publish-main
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+      # Read the check runs of the tested commit for the gate below.
+      checks: read
+    # The `branches:` filter matches the triggering run's head branch; restated here so the
+    # gate holds if that filter is edited away.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
+    env:
+      IMAGE_NAME: ghcr.io/busnes-app/kyvault-backend
+      TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      # The default event commit (main's head), never a ref taken from workflow_run input.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require CI to have passed for this commit
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          main_sha="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          # Main moving on while CI ran is ordinary: the newer commit's own run publishes it.
+          if [ "$sha" != "$TESTED_SHA" ] || [ "$sha" != "$main_sha" ]; then
+            echo "::notice::checkout ${sha}, tested ${TESTED_SHA} and remote main ${main_sha} differ; skipping publish"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # A run can conclude success with jobs skipped, so name every required job.
+          required=("Build and Test rust-toolchain" "Build and Test msrv" "Validate docker templates" "Validate Dockerfile syntax")
+          runs="$(gh api --paginate "repos/${REPO}/commits/${sha}/check-runs?filter=latest&per_page=100" \
+            --jq '.check_runs[] | "\(.name)\t\(.status)/\(.conclusion // "none")"')"
+          printf 'check runs for %s:\n%s\n' "$sha" "${runs:-<none>}"
+          missing=""
+          for job in "${required[@]}"; do
+            rows="$(printf '%s\n' "$runs" | awk -F'\t' -v j="$job" '$1 == j { print $2 }')"
+            if [ -z "$rows" ] || printf '%s\n' "$rows" | grep -qv '^completed/success$'; then
+              missing="${missing} [${job}: ${rows:-absent}]"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::refusing to publish ${sha}: CI did not pass for it:${missing}" >&2
+            exit 1
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      # A commit's tag is written once. A re-run finds it and stops; any lookup error other
+      # than "not found" stops too, rather than risk overwriting it.
+      - name: Refuse to overwrite an existing tag
+        id: fresh
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          if out="$(docker buildx imagetools inspect "${IMAGE_NAME}:${TESTED_SHA}" 2>&1)"; then
+            echo "::notice::${IMAGE_NAME}:${TESTED_SHA} already exists; not overwriting it"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          elif grep -qiE 'not found|manifest unknown|name unknown' <<<"$out"; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$out" >&2
+            echo "::error::could not tell whether ${IMAGE_NAME}:${TESTED_SHA} exists" >&2
+            exit 1
+          fi
+
+      - name: Check public image features
+        if: steps.fresh.outputs.push == 'true'
+        run: scripts/check-public-image-features.sh
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.fresh.outputs.push == 'true'
+
+      - name: Build the image locally
+        if: steps.fresh.outputs.push == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.debian
+          platforms: linux/amd64
+          load: true
+          tags: kyvault-backend:release-check
+          cache-from: type=gha
+
+      # The binary itself must be a release build: it refuses multi-tenant startup.
+      - name: Require a release build
+        if: steps.fresh.outputs.push == 'true'
+        run: |
+          set -euo pipefail
+          out="$(docker run --rm --network none -e TENANCY_MODE=multi kyvault-backend:release-check /vaultwarden 2>&1 || true)"
+          if ! grep -qF 'TENANCY_MODE=multi is not available in this release' <<<"$out"; then
+            printf '%s\n' "$out" >&2
+            echo "::error::the image does not refuse TENANCY_MODE=multi; refusing to publish it" >&2
+            exit 1
+          fi
+
+      - name: Build and push the commit tag
+        if: steps.fresh.outputs.push == 'true'
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.debian
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ env.TESTED_SHA }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest build provenance
+        if: steps.fresh.outputs.push == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # The same check the private pipeline runs before it trusts this digest.
+      - name: Verify the attestation
+        if: steps.fresh.outputs.push == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://${IMAGE_NAME}@${DIGEST}" \
+            --repo "$REPO" \
+            --signer-workflow "${REPO}/.github/workflows/publish-main.yml" \
+            --source-ref refs/heads/main \
+            --source-digest "$TESTED_SHA"
+          echo "published ${IMAGE_NAME}:${TESTED_SHA} as ${IMAGE_NAME}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"

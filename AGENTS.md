@@ -20,14 +20,19 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
 - Worker PQ tests use `ky-primitives/pqtls.RequireHybrid` and run in separate
   default and `GODEBUG=fips140=on` processes.
 
-- `TENANCY_MODE=multi` starts only with the `hosted` feature (private hosted image:
-  `docker build --build-arg DB=postgresql,s3,hosted .`) or the test-only `kye2e`
+- `TENANCY_MODE=multi` starts only with the `hosted` feature (private hosted binary:
+  `scripts/hosted-compile.sh` in the `hosted-deps` stage of `docker/Dockerfile.debian`,
+  offline and byte-reproducible; see README) or the test-only `kye2e`
   feature (`.test` issuers only). `hosted` accepts only the `HOSTED_ISSUERS` in
   `src/config.rs`, matching ky-kubernetes `docs/HOSTED-BUILD.md`; the two features never
   compile together. Never push a hosted image to a public registry.
   Public images get features only from Cargo defaults, `Dockerfile`, `docker/` and
   publishing workflows; `scripts/check-public-image-features.sh` refuses either
   feature there and `scripts/test-check-public-image-features.sh` proves it.
+- `docker/Dockerfile.debian` pins its Debian images by digest and apt to one
+  `debian_snapshot` (`docker/DockerSettings.yaml`); edit `Dockerfile.j2`, then `make` in `docker/`.
+  `publish-main.yml` pushes `ghcr.io/busnes-app/kyvault-backend:<full sha>` once per green main
+  commit and attests it; ky-kubernetes verifies that signer workflow, so keep its path.
 - User-facing product name comes from `config::PRODUCT_NAME`: "Krotri Vault" with
   `hosted`, "KyVault" otherwise (ky-ui `src/static/brand`, drift-tested), with the matching
   `OPERATOR_LINE`. Mail and the 404 page use `{{product_name}}` and `{{operator_line}}`; it also sets

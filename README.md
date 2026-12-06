@@ -58,10 +58,12 @@ services:
 
 ### Private hosted image (multi-tenant)
 
-`TENANCY_MODE=multi` runs only in a binary built with the private `hosted` Cargo feature (see [MULTI_TENANCY.md](MULTI_TENANCY.md)). Public images and release workflows never enable it, and CI fails if they do (`scripts/check-public-image-features.sh`). Build the hosted image by hand and push it only to the private registry:
+`TENANCY_MODE=multi` runs only in a binary built with the private `hosted` Cargo feature (see [MULTI_TENANCY.md](MULTI_TENANCY.md)). Public images and release workflows never enable it, and CI fails if they do (`scripts/check-public-image-features.sh`). The private pipeline (ky-kubernetes `docs/HOSTED-BUILD.md`) compiles the binary offline and byte-reproducibly, then copies it over `/vaultwarden` in the attested public image of the same commit (`ghcr.io/busnes-app/kyvault-backend:<sha>`, published by `publish-main.yml`):
 
 ```shell
-docker build --build-arg DB=postgresql,s3,hosted -t <private-registry>/kyvault-backend:hosted .
+docker buildx build -f docker/Dockerfile.debian --target hosted-deps --load -t kyvault-deps .
+docker run --rm --network none -v "$PWD/out:/out" kyvault-deps /app/scripts/hosted-compile.sh
+# out/vaultwarden: --features postgresql,s3,hosted, identical bytes for the same commit
 ```
 
 > [!CAUTION]
