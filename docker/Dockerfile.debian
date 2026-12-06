@@ -53,7 +53,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME="/root/.cargo" \
     USER="root"
 # Pin apt to one snapshot.debian.org date (`debian_snapshot` in DockerSettings.yaml)
-RUN printf '%s\n' \
+RUN cp /etc/apt/sources.list.d/debian.sources /etc/apt/debian.sources.dist && \
+    printf '%s\n' \
         'Types: deb' \
         'URIs: http://snapshot.debian.org/archive/debian/20261123T000000Z' \
         'Suites: trixie trixie-updates' \
@@ -208,7 +209,8 @@ ENV ROCKET_PROFILE="release" \
     DEBIAN_FRONTEND=noninteractive
 
 # Pin apt to one snapshot.debian.org date (`debian_snapshot` in DockerSettings.yaml)
-RUN printf '%s\n' \
+RUN cp /etc/apt/sources.list.d/debian.sources /etc/apt/debian.sources.dist && \
+    printf '%s\n' \
         'Types: deb' \
         'URIs: http://snapshot.debian.org/archive/debian/20261123T000000Z' \
         'Suites: trixie trixie-updates' \
@@ -234,7 +236,10 @@ RUN mkdir /data && \
         libpq5=17.12-0+deb13u1 \
         openssl=3.5.9-1~deb13u1 && \
     apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    # Ship the image's own apt sources, so `apt-get` in a container behaves as before
+    mv /etc/apt/debian.sources.dist /etc/apt/sources.list.d/debian.sources && \
+    rm /etc/apt/apt.conf.d/99snapshot
 
 VOLUME /data
 EXPOSE 80
