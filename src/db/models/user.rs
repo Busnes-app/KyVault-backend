@@ -69,8 +69,6 @@ pub struct User {
 
     pub avatar_color: Option<String>,
 
-    pub external_id: Option<String>, // Todo: Needs to be removed in the future, this is not used anymore.
-
     pub key_id: Option<KeyId>,
     pub tenant_id: Option<String>,
 }
@@ -233,8 +231,6 @@ impl User {
             api_key: None,
 
             avatar_color: None,
-
-            external_id: None, // Todo: Needs to be removed in the future, this is not used anymore.
 
             key_id: None,
             tenant_id: None,

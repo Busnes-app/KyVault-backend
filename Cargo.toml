@@ -116,8 +116,9 @@ tokio-util = { version = "0.7.20", features = ["compat"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
-# A safe, extensible ORM and Query builder
-diesel = { version = "2.3.14", features = ["chrono", "r2d2", "numeric", "64-column-tables"] }
+# A safe, extensible ORM and Query builder (32-column default; keep tables <= 32 cols so diesel
+# compile RSS stays ~1.2 GiB instead of ~3.3 GiB with 64-column-tables)
+diesel = { version = "2.3.14", features = ["chrono", "r2d2", "numeric"] }
 diesel_migrations = "2.3.2"
 tokio-postgres = { version = "0.7.16", optional = true }
 postgres-openssl = { version = "0.5.2", optional = true }
