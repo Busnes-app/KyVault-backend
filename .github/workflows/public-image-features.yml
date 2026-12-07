@@ -28,3 +28,6 @@ jobs:
 
       - name: Self-test the check
         run: scripts/test-check-public-image-features.sh
+
+      - name: Test hosted compile script
+        run: scripts/test-hosted-compile.sh
