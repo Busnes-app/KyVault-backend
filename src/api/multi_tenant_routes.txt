@@ -89,6 +89,9 @@ POST /api/folders/<folder_id>
 PUT /api/folders/<folder_id>
 POST /api/folders/<folder_id>/delete
 DELETE /api/folders/<folder_id>
+POST /api/organizations/domain/sso/verified
+GET /api/organizations/00000000-01DC-01DC-01DC-000000000000/auto-enroll-status
+GET /api/organizations/00000000-01DC-01DC-01DC-000000000000/policies/master-password
 GET /api/two-factor
 POST /api/two-factor/get-recover
 GET /api/two-factor/get-device-verification-settings

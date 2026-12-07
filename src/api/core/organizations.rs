@@ -93,6 +93,7 @@ pub fn routes() -> Vec<Route> {
         post_api_key,
         rotate_api_key,
         get_billing_warnings,
+        get_dummy_auto_enroll_status,
         get_auto_enroll_status,
         get_self_host_billing_metadata,
     ]
@@ -343,8 +344,25 @@ async fn get_user_collections(headers: Headers, conn: DbConn) -> Json<Value> {
 // Called during the SSO enrollment
 // The `identifier` should be the value returned by `get_org_domain_sso_verified`
 // The returned `Id` will then be passed to `get_master_password_policy` which will mainly ignore it
-#[get("/organizations/<identifier>/auto-enroll-status")]
+#[get("/organizations/00000000-01DC-01DC-01DC-000000000000/auto-enroll-status", rank = 1)]
+async fn get_dummy_auto_enroll_status(headers: Headers, conn: DbConn) -> JsonResult {
+    if CONFIG.is_multi_tenant() {
+        return Ok(Json(json!({
+            "id": FAKE_SSO_IDENTIFIER,
+            "identifier": FAKE_SSO_IDENTIFIER,
+            "resetPasswordEnabled": false,
+        })));
+    }
+
+    get_auto_enroll_status(FAKE_SSO_IDENTIFIER, headers, conn).await
+}
+
+#[get("/organizations/<identifier>/auto-enroll-status", rank = 2)]
 async fn get_auto_enroll_status(identifier: &str, headers: Headers, conn: DbConn) -> JsonResult {
+    if CONFIG.is_multi_tenant() {
+        err_code!("Resource not found.", Status::NotFound.code);
+    }
+
     let org = if identifier == FAKE_SSO_IDENTIFIER {
         match Membership::find_main_user_org(&headers.user.uuid, &conn).await {
             Some(member) => Organization::find_by_uuid(&member.org_uuid, &conn).await,

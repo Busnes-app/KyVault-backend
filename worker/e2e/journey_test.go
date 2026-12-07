@@ -711,11 +711,15 @@ func TestLiveHostedJourney(t *testing.T) {
 			{"GET", "/api/sync"}, {"GET", "/api/accounts/revision-date"}, {"GET", "/api/accounts/profile"},
 			{"GET", "/api/ciphers/" + ids[alice.sub]}, {"POST", "/api/ciphers"}, {"GET", "/api/tenancy/status"},
 			{"GET", "/api/tenancy/recovery/personal"}, {"DELETE", "/api/tenancy/recovery/personal"},
+			{"GET", "/api/organizations/00000000-01DC-01DC-01DC-000000000000/auto-enroll-status"},
 			{"GET", "/api/organizations/0a000000-0000-4000-8000-0000000000a9/export"},
 		} {
-			// Organisation routes are not mounted in multi mode at all (404).
+			// Organisation routes are not mounted in multi mode at all (404),
+			// except the fake-identifier auto-enroll-status route which refuses export_only with 403.
 			if r := call(t, c.method, r1+c.path, bearer(tok.AccessToken), item); r.code != 403 &&
-				!(strings.HasPrefix(c.path, "/api/organizations/") && r.code == 404) {
+				!(strings.HasPrefix(c.path, "/api/organizations/") &&
+					c.path != "/api/organizations/00000000-01DC-01DC-01DC-000000000000/auto-enroll-status" &&
+					r.code == 404) {
 				t.Fatalf("export session on %s %s: want 403, got %d %s", c.method, c.path, r.code, r.body)
 			}
 		}
