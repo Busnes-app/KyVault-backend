@@ -66,6 +66,8 @@ docker run --rm --network none -v "$PWD/out:/out" kyvault-deps /app/scripts/host
 # out/vaultwarden: --features postgresql,s3,hosted, identical bytes for the same commit
 ```
 
+The compile runs one job at a time (`CARGO_BUILD_JOBS=1`) with diesel's 64-column tables off and the hosted profile's `lto = "off"` and `codegen-units = 32`, so its peak RSS stays under 3 GiB and fits the 4 GB runner VMs. The pipeline admits a commit only after its main image is published, so a hosted build needs a commit whose `publish-main.yml` run succeeded.
+
 > [!CAUTION]
 > Never push a `hosted` image to a public registry (Docker Hub, public GHCR, Quay) or tag it with a public image name. The test-only `kye2e` feature is never used for hosted builds.
 
