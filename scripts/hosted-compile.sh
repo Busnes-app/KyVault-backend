@@ -5,14 +5,20 @@
 #   docker run --rm --network none -v <outdir>:/out <tag> /app/scripts/hosted-compile.sh
 # The features match MULTI_TENANCY.md: multi mode needs PostgreSQL and S3.
 set -euo pipefail
-cd /app
+src="${HOSTED_SRC:-/app}"
+out="${HOSTED_OUT:-/out}"
+cd "$src"
 
 # Same source and image give the same bytes: no host paths, no wall clock.
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || echo 0)}"
 export CARGO_INCREMENTAL=0
+# Cap cargo parallelism to 1 so two heavy rustc processes never share RAM (diesel alone peaks
+# at ~3.2 GiB anon RSS, vaultwarden fat-LTO ~4.5 GiB); job count does not change output bytes.
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
+[[ $CARGO_BUILD_JOBS =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: CARGO_BUILD_JOBS must be a positive integer: $CARGO_BUILD_JOBS" >&2; exit 1; }
 export RUSTFLAGS="--remap-path-prefix=/app=/build --remap-path-prefix=${CARGO_HOME}=/cargo"
 
 cargo build --frozen --offline --release --features postgresql,s3,hosted
-install -m 0755 target/release/vaultwarden /out/vaultwarden
-chown "$(stat -c %u:%g /out)" /out/vaultwarden
-sha256sum /out/vaultwarden
+install -m 0755 target/release/vaultwarden "$out/vaultwarden"
+chown "$(stat -c %u:%g "$out")" "$out/vaultwarden"
+sha256sum "$out/vaultwarden"
