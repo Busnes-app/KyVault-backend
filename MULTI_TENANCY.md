@@ -58,7 +58,11 @@ Two processes share one PostgreSQL database:
   and `cells/<cell>/tenants/<tenant_id>/sends/<send>/<id>`.
 - **Mounted routes.** Multi-tenant mode mounts only the `/api` and `/identity` routes listed in
   `src/api/multi_tenant_routes.txt`; everything else answers `404`. Left out at launch (owner
-  decision D17): every organisation, collection, sharing, admin-cipher and public-API route,
+  decision D17): every organisation, collection, sharing, admin-cipher and public-API route —
+  except the three single-IdP fake-identifier SSO enrollment routes (`POST /api/organizations/domain/sso/verified`,
+  `GET /api/organizations/00000000-01DC-01DC-01DC-000000000000/auto-enroll-status` returning fixed
+  `resetPasswordEnabled: false`, and `GET /api/organizations/00000000-01DC-01DC-01DC-000000000000/policies/master-password`,
+  none of which read organisation rows) —
   email change (KyIdentity owns identity), the registration routes, self-service account
   deletion (KyIdentity erasure is the only way) and custom Duo. A test fails when a
   route is added or removed without updating the list, so upstream merges add no hosted

@@ -93,6 +93,7 @@ pub fn routes() -> Vec<Route> {
         post_api_key,
         rotate_api_key,
         get_billing_warnings,
+        get_dummy_auto_enroll_status,
         get_auto_enroll_status,
         get_self_host_billing_metadata,
     ]
@@ -340,11 +341,35 @@ async fn get_user_collections(headers: Headers, conn: DbConn) -> Json<Value> {
     }))
 }
 
+pub(in crate::api) fn multi_tenant_auto_enroll_status_response(identifier: &str) -> JsonResult {
+    if identifier != FAKE_SSO_IDENTIFIER {
+        err_code!("Resource not found.", Status::NotFound.code);
+    }
+    Ok(Json(json!({
+        "id": FAKE_SSO_IDENTIFIER,
+        "identifier": FAKE_SSO_IDENTIFIER,
+        "resetPasswordEnabled": false,
+    })))
+}
+
 // Called during the SSO enrollment
 // The `identifier` should be the value returned by `get_org_domain_sso_verified`
 // The returned `Id` will then be passed to `get_master_password_policy` which will mainly ignore it
-#[get("/organizations/<identifier>/auto-enroll-status")]
+#[get("/organizations/00000000-01DC-01DC-01DC-000000000000/auto-enroll-status", rank = 1)]
+async fn get_dummy_auto_enroll_status(headers: Headers, conn: DbConn) -> JsonResult {
+    if CONFIG.is_multi_tenant() {
+        return multi_tenant_auto_enroll_status_response(FAKE_SSO_IDENTIFIER);
+    }
+
+    get_auto_enroll_status(FAKE_SSO_IDENTIFIER, headers, conn).await
+}
+
+#[get("/organizations/<identifier>/auto-enroll-status", rank = 2)]
 async fn get_auto_enroll_status(identifier: &str, headers: Headers, conn: DbConn) -> JsonResult {
+    if CONFIG.is_multi_tenant() {
+        err_code!("Resource not found.", Status::NotFound.code);
+    }
+
     let org = if identifier == FAKE_SSO_IDENTIFIER {
         match Membership::find_main_user_org(&headers.user.uuid, &conn).await {
             Some(member) => Organization::find_by_uuid(&member.org_uuid, &conn).await,
@@ -881,22 +906,26 @@ async fn get_org_details_impl(
     Ok(json!(ciphers_json))
 }
 
+pub(in crate::api) fn verified_sso_domain_response(domain: &str) -> Value {
+    json!({
+        "object": "list",
+        "data": [{
+            "organizationIdentifier": FAKE_SSO_IDENTIFIER,
+            // These appear to be unused
+            "organizationName": FAKE_SSO_IDENTIFIER,
+            "domainName": domain
+        }],
+        "continuationToken": null
+    })
+}
+
 // Returning a Domain/Organization here allow to prefill it and prevent prompting the user
 // So we return a dummy value, since we only support a single SSO integration, and do not use the response anywhere
 // In use since `v2025.6.0`, appears to use only the first `organizationIdentifier`
 #[post("/organizations/domain/sso/verified")]
 fn get_org_domain_sso_verified() -> JsonResult {
     // Always return a dummy value, no matter if SSO is enabled or not
-    Ok(Json(json!({
-        "object": "list",
-        "data": [{
-            "organizationIdentifier": FAKE_SSO_IDENTIFIER,
-            // These appear to be unused
-            "organizationName": FAKE_SSO_IDENTIFIER,
-            "domainName": CONFIG.domain()
-        }],
-        "continuationToken": null
-    })))
+    Ok(Json(verified_sso_domain_response(&CONFIG.domain())))
 }
 
 #[derive(FromForm)]
@@ -2056,15 +2085,19 @@ async fn list_policies_token(org_id: OrganizationId, token: &str, conn: DbConn) 
     })))
 }
 
+pub(in crate::api) fn dummy_master_password_policy_response(policy: Option<Value>) -> Value {
+    let (enabled, data) = match policy {
+        Some(policy) => (true, policy.to_string()),
+        None => (false, "null".to_owned()),
+    };
+    OrgPolicy::new(FAKE_SSO_IDENTIFIER.into(), OrgPolicyType::MasterPassword, enabled, data).to_json()
+}
+
 // Called during the SSO enrollment return the default policy
 #[get("/organizations/00000000-01DC-01DC-01DC-000000000000/policies/master-password", rank = 1)]
 fn get_dummy_master_password_policy() -> JsonResult {
-    let (enabled, data) = match CONFIG.sso_master_password_policy_value() {
-        Some(policy) if CONFIG.sso_enabled() => (true, policy.to_string()),
-        _ => (false, "null".to_owned()),
-    };
-    let policy = OrgPolicy::new(FAKE_SSO_IDENTIFIER.into(), OrgPolicyType::MasterPassword, enabled, data);
-    Ok(Json(policy.to_json()))
+    let policy = CONFIG.sso_master_password_policy_value().filter(|_| CONFIG.sso_enabled());
+    Ok(Json(dummy_master_password_policy_response(policy)))
 }
 
 // Called during the SSO enrollment return the org policy if it exists

@@ -215,14 +215,19 @@ func TestLivePostgres(t *testing.T) {
 	})
 
 	t.Run("1b hosted surface", func(t *testing.T) {
-		// Multi mode mounts no organisation, sharing, email-change or registration route:
-		// unmounted answers 404 before auth; a mounted route answers 401.
+		// Multi mode mounts no organisation, sharing, email-change or registration route
+		// except the three single-IdP fake-identifier SSO enrollment routes:
+		// unmounted answers 404 before auth; a mounted auth-gated route answers 401.
+		const fakeSSO = "00000000-01DC-01DC-01DC-000000000000"
+		tokA1 := e.accessToken(t, a1)
 		for _, base := range []string{r1, r2} {
 			for _, c := range []struct{ method, path string }{
 				{"POST", "/api/accounts/email-token"},
 				{"POST", "/api/accounts/email"},
 				{"POST", "/api/organizations"},
 				{"GET", "/api/organizations/" + orgA + "/users"},
+				{"GET", "/api/organizations/" + orgOA + "/auto-enroll-status"},
+				{"GET", "/api/organizations/" + orgOA + "/policies/master-password"},
 				{"PUT", "/api/ciphers/" + orgA + "/share"},
 				{"POST", "/identity/accounts/register/send-verification-email"},
 				// KyIdentity erasure is the only way to delete an account (L6); no custom Duo host (L7).
@@ -234,6 +239,56 @@ func TestLivePostgres(t *testing.T) {
 			} {
 				if r := call(t, c.method, base+c.path, nil, []byte("{}")); r.code != 404 {
 					t.Fatalf("%s %s%s: want 404, got %d", c.method, base, c.path, r.code)
+				}
+			}
+			// Even an authenticated org member gets 404 for real org UUIDs.
+			for _, path := range []string{
+				"/api/organizations/" + orgOA + "/auto-enroll-status",
+				"/api/organizations/" + orgOA + "/policies/master-password",
+			} {
+				if r := call(t, "GET", base+path, bearer(tokA1), nil); r.code != 404 {
+					t.Fatalf("authenticated GET %s%s: want 404, got %d %s", base, path, r.code, r.body)
+				}
+			}
+			// The three single-IdP SSO enrollment routes answer with only the fake identifier.
+			var verified struct {
+				Data []struct {
+					OrganizationIdentifier string `json:"organizationIdentifier"`
+				} `json:"data"`
+			}
+			if r := call(t, "POST", base+"/api/organizations/domain/sso/verified", nil, []byte(`{"email":"a1@e2e.test"}`)); r.code != 200 {
+				t.Fatalf("%s domain/sso/verified: want 200, got %d %s", base, r.code, r.body)
+			} else {
+				r.json(t, &verified)
+				if len(verified.Data) != 1 || verified.Data[0].OrganizationIdentifier != fakeSSO {
+					t.Fatalf("%s domain/sso/verified: unexpected %+v", base, verified)
+				}
+			}
+			var mpPolicy struct {
+				OrganizationID string `json:"organizationId"`
+			}
+			if r := call(t, "GET", base+"/api/organizations/"+fakeSSO+"/policies/master-password", nil, nil); r.code != 200 {
+				t.Fatalf("%s dummy master-password policy: want 200, got %d %s", base, r.code, r.body)
+			} else {
+				r.json(t, &mpPolicy)
+				if mpPolicy.OrganizationID != fakeSSO {
+					t.Fatalf("%s dummy master-password policy: want %s, got %+v", base, fakeSSO, mpPolicy)
+				}
+			}
+			if r := call(t, "GET", base+"/api/organizations/"+fakeSSO+"/auto-enroll-status", nil, nil); r.code != 401 {
+				t.Fatalf("%s unauthenticated auto-enroll-status: want 401, got %d", base, r.code)
+			}
+			var autoEnroll struct {
+				ID                   string `json:"id"`
+				Identifier           string `json:"identifier"`
+				ResetPasswordEnabled bool   `json:"resetPasswordEnabled"`
+			}
+			if r := call(t, "GET", base+"/api/organizations/"+fakeSSO+"/auto-enroll-status", bearer(tokA1), nil); r.code != 200 {
+				t.Fatalf("%s authenticated auto-enroll-status: want 200, got %d %s", base, r.code, r.body)
+			} else {
+				r.json(t, &autoEnroll)
+				if autoEnroll.ID != fakeSSO || autoEnroll.Identifier != fakeSSO || autoEnroll.ResetPasswordEnabled {
+					t.Fatalf("%s auto-enroll-status leaked org or unexpected body: %+v", base, autoEnroll)
 				}
 			}
 			if r := call(t, "POST", base+"/api/ciphers", nil, []byte("{}")); r.code != 401 {

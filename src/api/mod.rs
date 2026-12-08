@@ -178,6 +178,12 @@ mod multi_tenant_route_tests {
         }
     }
 
+    const MULTI_TENANT_SSO_ORG_ROUTES: &[&str] = &[
+        "POST /api/organizations/domain/sso/verified",
+        "GET /api/organizations/00000000-01DC-01DC-01DC-000000000000/auto-enroll-status",
+        "GET /api/organizations/00000000-01DC-01DC-01DC-000000000000/policies/master-password",
+    ];
+
     #[test]
     fn organisations_sharing_and_email_change_are_not_mounted() {
         let mounted: Vec<String> = multi_tenant_routes("/api", core_routes())
@@ -187,7 +193,7 @@ mod multi_tenant_route_tests {
             .collect();
         let refused = |k: &str| {
             let path = k.split_once(' ').unwrap().1;
-            path.starts_with("/api/organizations")
+            (path.starts_with("/api/organizations") && !MULTI_TENANT_SSO_ORG_ROUTES.contains(&k))
                 || path.starts_with("/api/public/")
                 || path.starts_with("/api/plans")
                 || path.starts_with("/api/ciphers/organization-details")
@@ -208,13 +214,81 @@ mod multi_tenant_route_tests {
         for k in &mounted {
             assert!(!refused(k), "{k} must not be mounted in multi-tenant mode");
         }
-        // The personal vault, SSO sign-in and the tenancy routes stay.
-        for k in ["GET /api/sync", "POST /api/ciphers", "POST /identity/connect/token", "GET /api/tenancy/export"] {
+        // The personal vault, SSO sign-in (single-IdP fake identifier only) and the tenancy routes stay.
+        for k in [
+            "GET /api/sync",
+            "POST /api/ciphers",
+            "POST /identity/connect/token",
+            "GET /api/tenancy/export",
+            "POST /api/organizations/domain/sso/verified",
+            "GET /api/organizations/00000000-01DC-01DC-01DC-000000000000/auto-enroll-status",
+            "GET /api/organizations/00000000-01DC-01DC-01DC-000000000000/policies/master-password",
+        ] {
             assert!(mounted.iter().any(|m| m == k), "{k} must stay mounted");
+        }
+        // Parameterised organisation routes stay unmounted even for auto-enroll and master-password.
+        for k in [
+            "GET /api/organizations/<identifier>/auto-enroll-status",
+            "GET /api/organizations/<org_id>/policies/master-password",
+            "POST /api/organizations",
+            "GET /api/organizations/<org_id>/users",
+        ] {
+            assert!(!mounted.iter().any(|m| m == k), "{k} must stay unmounted");
         }
         // Everything not refused above is listed, so the filter is the only change.
         for k in all_keys() {
             assert_eq!(mounted.contains(&k), !refused(&k), "unexpected allowlist entry state for {k}");
         }
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_sso_org_routes_dispatch_only_fake_identifier() {
+        use std::sync::{Arc, LazyLock};
+
+        use rocket::{http::Status, local::asynchronous::Client};
+
+        let rocket = rocket::build()
+            .mount("/api", multi_tenant_routes("/api", core_routes()))
+            .manage(Arc::clone(&WS_USERS))
+            .manage(Arc::clone(&WS_ANONYMOUS_SUBSCRIPTIONS));
+        let client = Client::tracked(rocket).await.expect("valid rocket instance");
+
+        // 1. Response payloads use only FAKE_SSO_IDENTIFIER and touch no organisation rows (or global CONFIG).
+        let verified = core::organizations::verified_sso_domain_response("https://vault.example.test");
+        assert_eq!(verified["data"][0]["organizationIdentifier"], crate::sso::FAKE_SSO_IDENTIFIER);
+
+        let policy = core::organizations::dummy_master_password_policy_response(None);
+        assert_eq!(policy["organizationId"], crate::sso::FAKE_SSO_IDENTIFIER);
+        assert_eq!(policy["object"], "policy");
+        assert_eq!(policy["enabled"], false);
+
+        let auto_enroll =
+            core::organizations::multi_tenant_auto_enroll_status_response(crate::sso::FAKE_SSO_IDENTIFIER)
+                .expect("fake identifier must succeed")
+                .into_inner();
+        assert_eq!(auto_enroll["id"], crate::sso::FAKE_SSO_IDENTIFIER);
+        assert_eq!(auto_enroll["identifier"], crate::sso::FAKE_SSO_IDENTIFIER);
+        assert_eq!(auto_enroll["resetPasswordEnabled"], false);
+
+        let other = "11111111-2222-3333-4444-555555555555";
+        let err = core::organizations::multi_tenant_auto_enroll_status_response(other)
+            .expect_err("non-fake identifier must be refused");
+        assert_eq!(err.error_code(), Status::NotFound.code);
+
+        // 2. Arbitrary org UUIDs and every other organisation route answer 404 before auth.
+        for (method, uri) in [
+            (rocket::http::Method::Get, format!("/api/organizations/{other}/auto-enroll-status")),
+            (rocket::http::Method::Get, format!("/api/organizations/{other}/policies/master-password")),
+            (rocket::http::Method::Post, "/api/organizations".to_owned()),
+            (rocket::http::Method::Get, format!("/api/organizations/{other}/users")),
+            (rocket::http::Method::Get, format!("/api/organizations/{other}/collections")),
+            (rocket::http::Method::Get, format!("/api/organizations/{other}/export")),
+        ] {
+            let res = client.req(method, uri.clone()).dispatch().await;
+            assert_eq!(res.status(), Status::NotFound, "{uri} must stay 404 in multi-tenant mode");
+        }
+
+        // Unit tests must not initialize the global CONFIG LazyLock (checked by http_client::tests).
+        assert!(LazyLock::get(&CONFIG).is_none());
     }
 }
