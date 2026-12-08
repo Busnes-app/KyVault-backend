@@ -269,7 +269,7 @@ Plus the Vaultwarden SSO settings (`SSO_ENABLED`, `SSO_ONLY`, `SSO_AUTHORITY`,
 | `CLEANUP_INTERVAL` | `60s` | Clamped to ≤ 60 s |
 | `PRUNE_INTERVAL` | `1h` | Expired `worker_processed_events` |
 | `STORAGE_WANT_BYTES` | `268435456` | Growth requested per active tenant |
-| `STORAGE_RENEW_BEFORE` | `180s` | < 900 s. Sent to the vault, which currently reports every live tenant on each pass. |
+| `STORAGE_RENEW_BEFORE` | `180s` | < 900 s. Sent to the vault: a live tenant reports when its grant is within this of expiry, or has changed. |
 | `TENANCY_RECONCILE_FROM_ZERO` | `false` | Restore reconciliation (above) |
 | `ATTACHMENTS_FOLDER` / `SENDS_FOLDER` | `$DATA_FOLDER/attachments` / `…/sends` | The vault's roots, set to the replicas' values: a local dir or an S3 root (below) |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_REGION` | — / — / `us-east-1` | For S3 roots; static keys only. `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` / `S3_REGION` win when set |
