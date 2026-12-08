@@ -906,7 +906,7 @@ async fn get_org_details_impl(
     Ok(json!(ciphers_json))
 }
 
-pub(in crate::api) fn verified_sso_domain_response(domain: String) -> Value {
+pub(in crate::api) fn verified_sso_domain_response(domain: &str) -> Value {
     json!({
         "object": "list",
         "data": [{
@@ -925,7 +925,7 @@ pub(in crate::api) fn verified_sso_domain_response(domain: String) -> Value {
 #[post("/organizations/domain/sso/verified")]
 fn get_org_domain_sso_verified() -> JsonResult {
     // Always return a dummy value, no matter if SSO is enabled or not
-    Ok(Json(verified_sso_domain_response(CONFIG.domain())))
+    Ok(Json(verified_sso_domain_response(&CONFIG.domain())))
 }
 
 #[derive(FromForm)]

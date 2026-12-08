@@ -254,7 +254,7 @@ mod multi_tenant_route_tests {
         let client = Client::tracked(rocket).await.expect("valid rocket instance");
 
         // 1. Response payloads use only FAKE_SSO_IDENTIFIER and touch no organisation rows (or global CONFIG).
-        let verified = core::organizations::verified_sso_domain_response("https://vault.example.test".to_owned());
+        let verified = core::organizations::verified_sso_domain_response("https://vault.example.test");
         assert_eq!(verified["data"][0]["organizationIdentifier"], crate::sso::FAKE_SSO_IDENTIFIER);
 
         let policy = core::organizations::dummy_master_password_policy_response(None);
