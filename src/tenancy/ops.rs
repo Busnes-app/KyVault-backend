@@ -1260,13 +1260,20 @@ const fn default_storage_limit() -> i64 {
     500
 }
 
-/// `renew_before_secs` is accepted and ignored: active tenants report on every call.
+const fn default_renew_before_secs() -> i64 {
+    180
+}
+
+/// An active tenant reports when its grant is missing or within `renew_before_secs` of expiry,
+/// or when it has a pending report or `storage_dirty`; not on every call.
 #[derive(Debug, Deserialize)]
 pub struct PrepareRequest {
     #[serde(default = "default_want_bytes")]
     pub want_bytes_default: i64,
     #[serde(default = "default_storage_limit")]
     pub limit: i64,
+    #[serde(default = "default_renew_before_secs")]
+    pub renew_before_secs: i64,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -1291,6 +1298,7 @@ pub fn storage_prepare(
     ensure_served_cells_configured(served_cells)?;
     let limit = usize::try_from(req.limit).unwrap_or(1).clamp(1, MAX_BATCH);
     let want_default = req.want_bytes_default.max(0);
+    let renew_at = now.saturating_add(req.renew_before_secs.clamp(0, MAX_GRANT_TTL_SECS));
 
     // Least recently reported first, so a capped batch rotates through every tenant even while
     // some reports keep failing upstream; then soonest-expiring (or missing) grants.
@@ -1303,16 +1311,19 @@ pub fn storage_prepare(
             tenants::storage_pending_seq
                 .is_not_null()
                 .and(tenants::storage_pending_used_bytes.is_not_null())
+                .or(tenants::storage_last_applied_seq.eq(0))
+                .or(tenants::storage_dirty.eq(true))
                 .or(tenants::app_enabled
                     .eq(true)
                     .and(tenants::status.eq(TENANT_STATUS_ACTIVE))
                     .and(tenants::deleted_at.is_null())
                     .and(tenants::erased_at.is_null())
-                    .and(tenants::authority_refreshed_at.is_not_null()))
-                .or(tenants::storage_ceiling_bytes.gt(0))
-                .or(tenants::storage_grant_expires_at.is_not_null())
-                .or(tenants::storage_last_applied_seq.eq(0))
-                .or(tenants::storage_dirty.eq(true)),
+                    .and(tenants::authority_refreshed_at.is_not_null())
+                    .or(tenants::storage_ceiling_bytes.gt(0))
+                    .or(tenants::storage_grant_expires_at.is_not_null())
+                    .and(
+                        tenants::storage_grant_expires_at.is_null().or(tenants::storage_grant_expires_at.le(renew_at)),
+                    )),
         )
         .order((
             tenants::storage_prepared_at.is_not_null().asc(),
@@ -1354,11 +1365,10 @@ pub fn storage_prepare(
                     want_bytes: want,
                 }));
             }
-            let needs = live_and_authorized
-                || t.storage_ceiling_bytes > 0
-                || t.storage_grant_expires_at.is_some()
-                || t.storage_last_applied_seq == 0
-                || t.storage_dirty;
+            let holds_grant =
+                live_and_authorized || t.storage_ceiling_bytes > 0 || t.storage_grant_expires_at.is_some();
+            let grant_due = t.storage_grant_expires_at.is_none_or(|e| e <= renew_at);
+            let needs = (holds_grant && grant_due) || t.storage_last_applied_seq == 0 || t.storage_dirty;
             if !needs {
                 return Ok(None);
             }
@@ -2232,6 +2242,7 @@ mod tests {
                 &PrepareRequest {
                     want_bytes_default: 1000,
                     limit: 500,
+                    renew_before_secs: 900,
                 },
                 &cells(),
                 NOW,
@@ -2456,6 +2467,7 @@ mod tests {
             &PrepareRequest {
                 want_bytes_default: 4096,
                 limit: 10,
+                renew_before_secs: 900,
             },
             &multi_cells,
             NOW,
@@ -2568,6 +2580,7 @@ mod tests {
             let req = PrepareRequest {
                 want_bytes_default: 1000,
                 limit: 2,
+                renew_before_secs: 900,
             };
             storage_prepare(c, &req, &cells(), now).unwrap().reports.into_iter().map(|r| r.org_id).collect()
         };
@@ -2617,6 +2630,7 @@ mod tests {
             let req = PrepareRequest {
                 want_bytes_default: 1000,
                 limit: 10,
+                renew_before_secs: 900,
             };
             storage_prepare(c, &req, &cells(), NOW)
                 .unwrap()
@@ -2639,6 +2653,93 @@ mod tests {
     }
 
     #[test]
+    fn idle_tenants_with_a_live_grant_do_not_report_until_renewal() {
+        let c = &mut test_sqlite_conn();
+        let ids: Vec<String> = (0..50).map(|i| format!("t{i:02}")).collect();
+        for id in &ids {
+            active_tenant(c, id);
+        }
+        let prepare = |c: &mut DbConnInner, now: i64| {
+            let req = PrepareRequest {
+                want_bytes_default: 1000,
+                limit: 500,
+                renew_before_secs: 180,
+            };
+            storage_prepare(c, &req, &cells(), now).unwrap().reports
+        };
+        let first = prepare(c, NOW);
+        assert_eq!(first.len(), 50, "no grant yet: every tenant reports");
+        let results = first
+            .iter()
+            .map(|r| ApplyItem {
+                org_id: r.org_id.clone(),
+                result: "ok".to_owned(),
+                report_seq: r.seq,
+                seq: r.seq,
+                ceiling_bytes: 5000,
+                ttl_seconds: 600,
+                pool_bytes: 9000,
+                org_used_bytes: r.used_bytes,
+                over_since: None,
+            })
+            .collect();
+        assert_eq!(
+            storage_apply(
+                c,
+                &ApplyRequest {
+                    sent_at: NOW,
+                    results
+                },
+                &cells(),
+                NOW
+            )
+            .unwrap()
+            .applied,
+            50
+        );
+
+        // The idle pin: a 30 s worker pass over 50 granted tenants selects and writes nothing.
+        for tick in 1..=13 {
+            assert!(prepare(c, NOW + tick * 30).is_empty(), "tick {tick}");
+        }
+        let seqs = |c: &mut DbConnInner| tenants::table.select(tenants::storage_report_seq).load::<i64>(c).unwrap();
+        assert!(seqs(c).iter().all(|s| *s == 1), "idle passes bump no report sequence");
+
+        // Inside the renewal window (grant expires at NOW + 600) everyone reports again.
+        assert_eq!(prepare(c, NOW + 420).len(), 50);
+    }
+
+    #[test]
+    fn a_granted_tenant_reports_early_when_dirty_or_its_grant_is_gone() {
+        let c = &mut test_sqlite_conn();
+        active_tenant(c, "t1");
+        exec(
+            c,
+            &format!(
+                "UPDATE tenants SET storage_last_applied_seq = 3, storage_ceiling_bytes = 5000, \
+                 storage_grant_expires_at = {} WHERE id = 't1'",
+                NOW + 600
+            ),
+        );
+        let prepare = |c: &mut DbConnInner| {
+            let req = PrepareRequest {
+                want_bytes_default: 1000,
+                limit: 10,
+                renew_before_secs: 180,
+            };
+            storage_prepare(c, &req, &cells(), NOW).unwrap().reports.len()
+        };
+        assert_eq!(prepare(c), 0);
+        exec(c, "UPDATE tenants SET storage_dirty = 1 WHERE id = 't1'");
+        assert_eq!(prepare(c), 1, "a usage drop still reports at once");
+        exec(
+            c,
+            "UPDATE tenants SET storage_pending_seq = NULL, storage_pending_used_bytes = NULL, storage_grant_expires_at = NULL WHERE id = 't1'",
+        );
+        assert_eq!(prepare(c), 1, "a lapsed grant reports at once");
+    }
+
+    #[test]
     fn suspended_tenant_reports_once_after_its_grant_is_fenced() {
         let c = &mut test_sqlite_conn();
         reconcile(c, vec![snap("t1", "active", true, 1)], false, NOW);
@@ -2647,6 +2748,7 @@ mod tests {
             let req = PrepareRequest {
                 want_bytes_default: 1000,
                 limit: 10,
+                renew_before_secs: 900,
             };
             storage_prepare(c, &req, &cells(), NOW)
                 .unwrap()
@@ -2678,6 +2780,7 @@ mod tests {
         let req = PrepareRequest {
             want_bytes_default: 1000,
             limit: 10,
+            renew_before_secs: 900,
         };
         assert!(storage_prepare(c, &req, &cells(), NOW).unwrap().reports.is_empty());
 
@@ -2849,6 +2952,7 @@ mod tests {
             &PrepareRequest {
                 want_bytes_default: 1000,
                 limit: 500,
+                renew_before_secs: 900,
             },
             &served,
             NOW,
