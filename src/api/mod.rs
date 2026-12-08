@@ -243,7 +243,7 @@ mod multi_tenant_route_tests {
 
     #[tokio::test]
     async fn multi_tenant_sso_org_routes_dispatch_only_fake_identifier() {
-        use std::sync::Arc;
+        use std::sync::{Arc, LazyLock};
 
         use rocket::{http::Status, local::asynchronous::Client};
 
@@ -253,31 +253,29 @@ mod multi_tenant_route_tests {
             .manage(Arc::clone(&WS_ANONYMOUS_SUBSCRIPTIONS));
         let client = Client::tracked(rocket).await.expect("valid rocket instance");
 
-        // 1. POST /api/organizations/domain/sso/verified answers with FAKE_SSO_IDENTIFIER.
-        let res = client
-            .post("/api/organizations/domain/sso/verified")
-            .body(r#"{"email":"user@example.com"}"#)
-            .dispatch()
-            .await;
-        assert_eq!(res.status(), Status::Ok);
-        let body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
-        assert_eq!(body["data"][0]["organizationIdentifier"], crate::sso::FAKE_SSO_IDENTIFIER);
+        // 1. Response payloads use only FAKE_SSO_IDENTIFIER and touch no organisation rows (or global CONFIG).
+        let verified = core::organizations::verified_sso_domain_response("https://vault.example.test".to_owned());
+        assert_eq!(verified["data"][0]["organizationIdentifier"], crate::sso::FAKE_SSO_IDENTIFIER);
 
-        // 2. GET /api/organizations/<FAKE_SSO_IDENTIFIER>/policies/master-password answers with FAKE_SSO_IDENTIFIER.
-        let path = format!("/api/organizations/{}/policies/master-password", crate::sso::FAKE_SSO_IDENTIFIER);
-        let res = client.get(&path).dispatch().await;
-        assert_eq!(res.status(), Status::Ok);
-        let body: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
-        assert_eq!(body["organizationId"], crate::sso::FAKE_SSO_IDENTIFIER);
-        assert_eq!(body["object"], "policy");
+        let policy = core::organizations::dummy_master_password_policy_response(None);
+        assert_eq!(policy["organizationId"], crate::sso::FAKE_SSO_IDENTIFIER);
+        assert_eq!(policy["object"], "policy");
+        assert_eq!(policy["enabled"], false);
 
-        // 3. GET /api/organizations/<FAKE_SSO_IDENTIFIER>/auto-enroll-status is mounted and auth-gated (401 without bearer token).
-        let path = format!("/api/organizations/{}/auto-enroll-status", crate::sso::FAKE_SSO_IDENTIFIER);
-        let res = client.get(&path).dispatch().await;
-        assert_eq!(res.status(), Status::Unauthorized);
+        let auto_enroll =
+            core::organizations::multi_tenant_auto_enroll_status_response(crate::sso::FAKE_SSO_IDENTIFIER)
+                .expect("fake identifier must succeed")
+                .into_inner();
+        assert_eq!(auto_enroll["id"], crate::sso::FAKE_SSO_IDENTIFIER);
+        assert_eq!(auto_enroll["identifier"], crate::sso::FAKE_SSO_IDENTIFIER);
+        assert_eq!(auto_enroll["resetPasswordEnabled"], false);
 
-        // 4. Arbitrary org UUIDs and every other organisation route answer 404 before auth.
         let other = "11111111-2222-3333-4444-555555555555";
+        let err = core::organizations::multi_tenant_auto_enroll_status_response(other)
+            .expect_err("non-fake identifier must be refused");
+        assert_eq!(err.error_code(), Status::NotFound.code);
+
+        // 2. Arbitrary org UUIDs and every other organisation route answer 404 before auth.
         for (method, uri) in [
             (rocket::http::Method::Get, format!("/api/organizations/{other}/auto-enroll-status")),
             (rocket::http::Method::Get, format!("/api/organizations/{other}/policies/master-password")),
@@ -289,5 +287,8 @@ mod multi_tenant_route_tests {
             let res = client.req(method, uri.clone()).dispatch().await;
             assert_eq!(res.status(), Status::NotFound, "{uri} must stay 404 in multi-tenant mode");
         }
+
+        // Unit tests must not initialize the global CONFIG LazyLock (checked by http_client::tests).
+        assert!(LazyLock::get(&CONFIG).is_none());
     }
 }

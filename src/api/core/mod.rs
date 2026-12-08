@@ -5,7 +5,7 @@ mod ciphers;
 mod emergency_access;
 mod events;
 mod folders;
-mod organizations;
+pub(in crate::api) mod organizations;
 mod public;
 mod sends;
 mod tenancy;
