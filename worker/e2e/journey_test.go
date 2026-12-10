@@ -631,7 +631,7 @@ func TestLiveHostedJourney(t *testing.T) {
 		// account or a callback in another browser never confirms, and a refusal burns the challenge.
 		for name, c := range map[string]map[string]any{
 			"password only":    factorClaims(alice.claims(), "urn:kysignon:acr:pwd", "pwd"),
-			"recovery code":    factorClaims(alice.claims(), mfaACR, "pwd", "urn:kysignon:amr:recovery", "mfa"),
+			"recovery code":    factorClaims(alice.claims(), mfaACR, "pwd", "otp", "urn:kysignon:amr:recovery", "mfa"),
 			"device assertion": factorClaims(alice.claims(), mfaACR, "hwk", "user", "mfa"),
 			"older session":    with(good(), "auth_time", time.Now().Unix()-600),
 			"another account":  factorClaims(carol.claims(), mfaACR, "pwd", "otp", "mfa"),
@@ -671,6 +671,18 @@ func TestLiveHostedJourney(t *testing.T) {
 		three := alice.addItem(t, r1, tok, "hard delete three")
 		if r := call(t, "DELETE", r1+"/api/ciphers/"+three, withGrant(ch), nil); r.code == 200 || gone(three) {
 			t.Fatalf("grant spent twice: %d %s", r.code, r.body)
+		}
+
+		// A grant is spent once even when its action fails: the replay is refused as used.
+		ghost := fmt.Sprintf(`{"ids":["%s"]}`, "0b5e0000-0000-4000-8000-00000000dead")
+		ch = refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers", bearer(tok), []byte(ghost)))
+		if e.stepUp(t, r1, tok, ch, good(), true) != "ok" {
+			t.Fatal("ghost step-up")
+		}
+		for i, want := range []string{"doesn't exist", "already used"} {
+			if r := call(t, "DELETE", r1+"/api/ciphers", withGrant(ch), []byte(ghost)); r.code == 200 || !strings.Contains(string(r.body), want) {
+				t.Fatalf("spend %d: want %q, got %d %s", i+1, want, r.code, r.body)
+			}
 		}
 
 		// Bulk: the grant names the exact set.
