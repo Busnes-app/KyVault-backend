@@ -502,12 +502,21 @@ impl TestDb {
     pub fn all() -> Vec<Self> {
         let mut dbs = Vec::new();
         #[cfg(sqlite)]
-        dbs.push(Self::Sqlite(
-            std::env::temp_dir()
-                .join(format!("kyvault-test-{}.sqlite3", crate::util::get_uuid()))
-                .display()
-                .to_string(),
-        ));
+        {
+            // Migrate one template per test binary and copy it: migrating every test's file kept
+            // test threads busy long enough to reorder the CONFIG guard tests.
+            static TEMPLATE: OnceLock<std::path::PathBuf> = OnceLock::new();
+            let tmp =
+                |name: &str| std::env::temp_dir().join(format!("kyvault-{name}-{}.sqlite3", crate::util::get_uuid()));
+            let template = TEMPLATE.get_or_init(|| {
+                let path = tmp("template");
+                drop(test_sqlite_conn_at(&path.display().to_string()));
+                path
+            });
+            let path = tmp("test");
+            std::fs::copy(template, &path).expect("copy sqlite template");
+            dbs.push(Self::Sqlite(path.display().to_string()));
+        }
         #[cfg(postgresql)]
         match std::env::var("KY_TEST_POSTGRES_DSN") {
             Ok(dsn) => dbs.push(Self::Postgresql(dsn)),
