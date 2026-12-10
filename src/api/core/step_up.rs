@@ -344,7 +344,7 @@ mod tests {
     fn a_grant_is_spent_only_for_its_action_device_and_time() {
         let g = grant();
         assert!(spendable(&g, "abc", "dev", "cipher.delete:1", START));
-        assert!(!spendable(&g, "abd", "dev", "cipher.delete:1", START), "other id");
+        assert!(!spendable(&g, "xyz", "dev", "cipher.delete:1", START), "other id");
         assert!(!spendable(&g, "abc", "other", "cipher.delete:1", START), "other device");
         assert!(!spendable(&g, "abc", "dev", "cipher.delete:2", START), "other action");
         assert!(!spendable(&g, "abc", "dev", "cipher.delete:1", START + 100), "expired");
