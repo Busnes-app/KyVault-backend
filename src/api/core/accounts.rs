@@ -238,7 +238,7 @@ pub struct SetPasswordData {
 }
 
 /// Trims whitespace from password hints, and converts blank password hints to `None`.
-fn clean_password_hint(password_hint: Option<&String>) -> Option<String> {
+pub(super) fn clean_password_hint(password_hint: Option<&String>) -> Option<String> {
     match password_hint {
         None => None,
         Some(h) => match h.trim() {
@@ -248,7 +248,7 @@ fn clean_password_hint(password_hint: Option<&String>) -> Option<String> {
     }
 }
 
-fn enforce_password_hint_setting(password_hint: Option<&String>) -> EmptyResult {
+pub(super) fn enforce_password_hint_setting(password_hint: Option<&String>) -> EmptyResult {
     if password_hint.is_some() && !CONFIG.password_hints_allowed() {
         err!("Password hints have been disabled by the administrator. Remove the hint and try again.");
     }
@@ -449,6 +449,7 @@ async fn post_set_password(data: Json<SetPasswordData>, headers: Headers, conn: 
     let data: SetPasswordData = data.into_inner();
     let mut user = headers.user;
 
+    super::keyring::refuse_stock_first_key(CONFIG.is_multi_tenant(), &user)?;
     if user.private_key.is_some() || !user.password_hash.is_empty() {
         err!("Account already initialized, cannot set password")
     }
@@ -653,8 +654,17 @@ async fn post_keys(data: Json<KeysData>, headers: Headers, conn: DbConn) -> Json
 
     let mut user = headers.user;
 
+    super::keyring::refuse_stock_first_key(CONFIG.is_multi_tenant(), &user)?;
     if user.private_key.is_some() || user.public_key.is_some() {
         err!("User has existing keypair")
+    }
+    if CONFIG.is_multi_tenant() {
+        user.insert_keypair(data.encrypted_private_key, data.public_key, &conn).await?;
+        return Ok(Json(json!({
+            "privateKey": user.private_key,
+            "publicKey": user.public_key,
+            "object":"keys"
+        })));
     }
 
     let expected_stamp = user.security_stamp.clone();
@@ -765,7 +775,7 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     save_result
 }
 
-fn set_kdf_data(user: &mut User, data: &KDFData) -> EmptyResult {
+pub(super) fn set_kdf_data(user: &mut User, data: &KDFData) -> EmptyResult {
     if data.kdf == UserKdfType::Pbkdf2 as i32 && data.kdf_iterations < 100_000 {
         err!("PBKDF2 KDF iterations must be at least 100000.")
     }
@@ -1040,6 +1050,10 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     // TODO: See if we can wrap everything within a SQL Transaction. If something fails it should revert everything.
     let data: KeyData = data.into_inner();
 
+    // D8: rotating the user key would strand the keyring wrap, which can't be re-wrapped yet.
+    if CONFIG.is_multi_tenant() && headers.user.keyring_wrap(&conn).await.is_some() {
+        err_code!("Remove Krotri Account unlock before rotating your encryption key", 409);
+    }
     if !headers.user.check_valid_password(&data.old_master_key_authentication_hash) {
         err!("Invalid password")
     }
@@ -1185,6 +1199,7 @@ struct KeyIdData {
 #[post("/accounts/key-management/user-key-id", data = "<data>")]
 async fn post_user_key(data: Json<KeyIdData>, headers: Headers, conn: DbConn) -> EmptyResult {
     let mut user = headers.user;
+    super::keyring::refuse_stock_first_key(CONFIG.is_multi_tenant(), &user)?;
     if user.key_id.is_some() {
         err_code!("Unexpected data", Status::UnprocessableEntity.code);
     }

@@ -9,7 +9,7 @@ use crate::{
     crypto,
     db::{
         DbConn, DbConnInner,
-        schema::{devices, tenants, users},
+        schema::{device_revocations, devices, tenants, users},
     },
     error::MapResult,
     util::{format_date, get_uuid},
@@ -382,9 +382,15 @@ impl Device {
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        let tombstones = if crate::CONFIG.is_multi_tenant() {
+            Tombstones::KeepUser
+        } else {
+            Tombstones::Skip
+        };
+        let users = [user_uuid.to_string()];
+        let now = Utc::now().naive_utc();
         conn.run(move |conn| {
-            diesel::delete(devices::table.filter(devices::user_uuid.eq(user_uuid)))
-                .execute(conn)
+            conn.transaction(|conn| delete_devices_with_tombstones(conn, &users, tombstones, now))
                 .map_res("Error removing devices for user")
         })
         .await
@@ -621,3 +627,55 @@ pub struct DeviceId(String);
 
 #[derive(Clone, Debug, DieselNewType, Display, From, FromForm, Serialize, Deserialize, UuidFromParam)]
 pub struct PushId(pub String);
+
+/// Hosted tombstones live this long (Android spec: 100 days).
+const REVOCATION_DAYS: i64 = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tombstones {
+    /// Single-tenant: no tombstones.
+    Skip,
+    /// Logout of every session or admin deletion: the tombstone names the user.
+    KeepUser,
+    /// Erasure and purge leave no user identifier behind.
+    Anonymous,
+}
+
+/// The one way devices are deleted (a source test forbids any other). In the caller's transaction
+/// it writes a tombstone per refresh token (SHA-256, 100 days), so a deleted phone learns it was
+/// revoked, then deletes the rows. PostgreSQL callers hold the user rows already; locking the
+/// device rows keeps `tenants -> users -> devices` and stops a refresh rotating a token meanwhile.
+pub fn delete_devices_with_tombstones(
+    conn: &mut DbConnInner,
+    users: &[String],
+    tombstones: Tombstones,
+    now: NaiveDateTime,
+) -> QueryResult<usize> {
+    let mut deleted = 0;
+    for chunk in users.chunks(1000) {
+        let of = || devices::table.filter(devices::user_uuid.eq_any(chunk));
+        if tombstones != Tombstones::Skip {
+            #[cfg(postgresql)]
+            #[allow(irrefutable_let_patterns, reason = "single-variant when only postgresql is compiled in")]
+            if let DbConnInner::Postgresql(pg) = conn {
+                of().select(devices::uuid).for_update().load::<String>(pg)?;
+            }
+            let rows: Vec<(String, String)> = of().select((devices::user_uuid, devices::refresh_token)).load(conn)?;
+            for (user, token) in rows {
+                let hash = crypto::sha256_hex(token.as_bytes());
+                if device_revocations::table.find(&hash).count().get_result::<i64>(conn)? == 0 {
+                    diesel::insert_into(device_revocations::table)
+                        .values((
+                            device_revocations::refresh_token_hash.eq(hash),
+                            device_revocations::user_uuid.eq((tombstones == Tombstones::KeepUser).then_some(user)),
+                            device_revocations::revoked_at.eq(now),
+                            device_revocations::expires_at.eq(now + chrono::TimeDelta::days(REVOCATION_DAYS)),
+                        ))
+                        .execute(conn)?;
+                }
+            }
+        }
+        deleted += diesel::delete(of()).execute(conn)?;
+    }
+    Ok(deleted)
+}

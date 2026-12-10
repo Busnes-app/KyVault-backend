@@ -684,9 +684,24 @@ pub struct Headers {
 /// `Headers` refuses these sessions everywhere else, and this guard refuses every other session.
 pub struct ExportHeaders(pub Headers);
 
-/// Request-local marker set by `ExportHeaders`. The first guard to read it fixes it, so a request
-/// that resolved `Headers` before `ExportHeaders` stays ordinary and refuses the export session.
-struct ExportRoute(bool);
+/// A hosted session of either kind, for `POST /api/tenancy/keyring/binding` only: an active
+/// ordinary session, or an export-only one whose org is exportable. The token's own claim decides.
+pub struct BindingHeaders {
+    pub headers: Headers,
+    pub export_only: bool,
+}
+
+/// Which sessions a guard admits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Ordinary,
+    Export,
+    Either,
+}
+
+/// Request-local marker: the first guard to resolve fixes the scope, so a later guard of another
+/// kind in the same request is refused instead of reinterpreting the session.
+struct ExportRoute(Scope);
 
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for ExportHeaders {
@@ -696,10 +711,22 @@ impl<'r> FromRequest<'r> for ExportHeaders {
         if !CONFIG.is_multi_tenant() {
             return Outcome::Forward(Status::NotFound);
         }
-        if !request.local_cache(|| ExportRoute(true)).0 {
-            err_handler!("Export route guard resolved after ordinary headers")
+        Headers::scoped(request, Scope::Export).await.map(|(h, _)| ExportHeaders(h))
+    }
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for BindingHeaders {
+    type Error = &'static str;
+
+    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        if !CONFIG.is_multi_tenant() {
+            return Outcome::Forward(Status::NotFound);
         }
-        Headers::from_request(request).await.map(ExportHeaders)
+        Headers::scoped(request, Scope::Either).await.map(|(headers, export_only)| BindingHeaders {
+            headers,
+            export_only,
+        })
     }
 }
 
@@ -708,9 +735,52 @@ impl<'r> FromRequest<'r> for Headers {
     type Error = &'static str;
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let headers = request.headers();
-        let export = request.local_cache(|| ExportRoute(false)).0;
+        Headers::scoped(request, Scope::Ordinary).await.map(|(h, _)| h)
+    }
+}
 
+/// Hosted: whether a guard of scope `want` admits this session. `Ok` is the user's tenant, whose
+/// check then follows the token's own `export` scope. The binding claim answers `403` to every
+/// refusal; the other guards keep `401` for a disabled user or a tenant mismatch.
+pub(crate) fn session_scope<'a>(
+    want: Scope,
+    enabled: bool,
+    user_tid: Option<&'a str>,
+    token_tid: Option<&str>,
+    export: bool,
+) -> Result<(&'a str, bool), (Status, &'static str)> {
+    let deny = if want == Scope::Either {
+        Status::Forbidden
+    } else {
+        Status::Unauthorized
+    };
+    if !enabled {
+        return Err((deny, "User is disabled"));
+    }
+    let Some(tenant_id) = user_tid.filter(|s| !s.is_empty()) else {
+        return Err((deny, "User has no tenant binding"));
+    };
+    if token_tid != Some(tenant_id) {
+        return Err((deny, "Token tenant mismatch"));
+    }
+    match (want, export) {
+        (Scope::Export, false) => Err((Status::Forbidden, "Only export-only sessions may use the restricted export")),
+        (Scope::Ordinary, true) => {
+            Err((Status::Forbidden, "Export-only sessions are not allowed on ordinary vault endpoints"))
+        }
+        // The tenant check follows the token's scope, never the route's.
+        _ => Ok((tenant_id, export)),
+    }
+}
+
+impl Headers {
+    /// The one bearer check behind `Headers`, `ExportHeaders` and `BindingHeaders`. Returns the
+    /// session's `export_only` scope.
+    async fn scoped(request: &Request<'_>, want: Scope) -> Outcome<(Self, bool), &'static str> {
+        let headers = request.headers();
+        if request.local_cache(|| ExportRoute(want)).0 != want {
+            err_handler!("Session guards of different scopes in one request")
+        }
         let host = try_outcome!(Host::from_request(request).await).host;
         let Outcome::Success(ip) = ClientIp::from_request(request).await else {
             err_handler!("Error getting Client IP")
@@ -747,28 +817,17 @@ impl<'r> FromRequest<'r> for Headers {
             err_handler!("Device has no user associated")
         };
 
-        if !user.enabled {
+        let export = claims.export_only.unwrap_or(false);
+        if !CONFIG.is_multi_tenant() && !user.enabled {
             err_handler!("User is disabled")
         }
-
         if CONFIG.is_multi_tenant() {
-            let Some(tenant_id) = user.tenant_id.as_deref().filter(|s| !s.is_empty()) else {
-                err_handler!("User has no tenant binding")
-            };
-            if claims.tid.as_deref() != Some(tenant_id) {
-                err_handler!("Token tenant mismatch")
-            }
-            if claims.export_only.unwrap_or(false) != export {
-                return Outcome::Error((
-                    Status::Forbidden,
-                    if export {
-                        "Only export-only sessions may use the restricted export"
-                    } else {
-                        "Export-only sessions are not allowed on ordinary vault endpoints"
-                    },
-                ));
-            }
-            let tenant = if export {
+            let (tenant_id, exportable) =
+                match session_scope(want, user.enabled, user.tenant_id.as_deref(), claims.tid.as_deref(), export) {
+                    Ok(scope) => scope,
+                    Err(refusal) => return Outcome::Error(refusal),
+                };
+            let tenant = if exportable {
                 crate::tenancy::check_tenant_exportable(tenant_id, &conn).await
             } else {
                 crate::tenancy::check_tenant_active(tenant_id, &conn).await
@@ -808,12 +867,15 @@ impl<'r> FromRequest<'r> for Headers {
             }
         }
 
-        Outcome::Success(Headers {
-            host,
-            device,
-            user,
-            ip,
-        })
+        Outcome::Success((
+            Headers {
+                host,
+                device,
+                user,
+                ip,
+            },
+            export,
+        ))
     }
 }
 

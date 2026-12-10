@@ -58,7 +58,9 @@ pub use self::attachment::{Attachment, AttachmentId};
 pub use self::auth_request::{AuthRequest, AuthRequestId};
 pub use self::cipher::{Cipher, CipherId, RepromptType};
 pub use self::collection::{Collection, CollectionCipher, CollectionId, CollectionUser};
-pub use self::device::{Device, DeviceId, DeviceType, DeviceWithAuthRequest, PushId};
+pub use self::device::{
+    Device, DeviceId, DeviceType, DeviceWithAuthRequest, PushId, Tombstones, delete_devices_with_tombstones,
+};
 pub use self::emergency_access::{
     EMERGENCY_ACCESS_TIMEOUT_RANGE, EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType,
 };
@@ -83,4 +85,6 @@ pub use self::tenant::{
 pub use self::two_factor::{TwoFactor, TwoFactorType};
 pub use self::two_factor_duo_context::TwoFactorDuoContext;
 pub use self::two_factor_incomplete::TwoFactorIncomplete;
+#[cfg(test)]
+pub use self::user::insert_keypair_tx;
 pub use self::user::{Invitation, KeyId, SsoUser, User, UserId, UserKdfType, UserPatch, UserStampException};

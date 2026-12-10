@@ -486,6 +486,56 @@ pub fn test_sqlite_conn_at(url: &str) -> DbConnInner {
     DbConnInner::Sqlite(conn)
 }
 
+/// A database for backend-generic tests: a file-backed SQLite (threads can share it) and, when
+/// `KY_TEST_POSTGRES_DSN` is set, PostgreSQL. CI sets it; a CI run without it fails.
+#[cfg(all(test, any(sqlite, postgresql)))]
+#[derive(Clone)]
+pub enum TestDb {
+    #[cfg(sqlite)]
+    Sqlite(String),
+    #[cfg(postgresql)]
+    Postgresql(String),
+}
+
+#[cfg(all(test, any(sqlite, postgresql)))]
+impl TestDb {
+    pub fn all() -> Vec<Self> {
+        let mut dbs = Vec::new();
+        #[cfg(sqlite)]
+        dbs.push(Self::Sqlite(
+            std::env::temp_dir()
+                .join(format!("kyvault-test-{}.sqlite3", crate::util::get_uuid()))
+                .display()
+                .to_string(),
+        ));
+        #[cfg(postgresql)]
+        match std::env::var("KY_TEST_POSTGRES_DSN") {
+            Ok(dsn) => dbs.push(Self::Postgresql(dsn)),
+            Err(_) => assert!(std::env::var_os("CI").is_none(), "CI must set KY_TEST_POSTGRES_DSN"),
+        }
+        dbs
+    }
+
+    pub fn open(&self) -> DbConnInner {
+        match self {
+            #[cfg(sqlite)]
+            Self::Sqlite(path) => test_sqlite_conn_at(path),
+            #[cfg(postgresql)]
+            Self::Postgresql(dsn) => {
+                use diesel_migrations::MigrationHarness;
+                static MIGRATED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+                let mut conn = diesel::pg::PgConnection::establish(dsn).expect("connect to KY_TEST_POSTGRES_DSN");
+                let mut migrated = MIGRATED.lock().unwrap();
+                if !*migrated {
+                    conn.run_pending_migrations(postgresql_migrations::MIGRATIONS).expect("run postgresql migrations");
+                    *migrated = true;
+                }
+                DbConnInner::Postgresql(conn)
+            }
+        }
+    }
+}
+
 // Embed the migrations from the migrations folder into the application
 // This way, the program automatically migrates the database to the latest version
 // https://docs.rs/diesel_migrations/*/diesel_migrations/macro.embed_migrations.html

@@ -45,6 +45,9 @@ pub struct OIDCAuthenticatedUser {
     pub subject: String,
     #[serde(default)]
     pub is_staff_admin: bool,
+    /// The ID token's `keyring_handoff` claim (hosted keyring sign-ins only).
+    #[serde(default)]
+    pub keyring: Option<crate::sso_client::KeyringHandoffClaim>,
 }
 
 impl_FromToSqlText!(OIDCAuthenticatedUser);
@@ -64,6 +67,8 @@ pub struct SsoAuth {
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     pub binding_hash: Option<String>,
+    /// The X-Wing public key of a hosted keyring sign-in (`web` only).
+    pub keyring_pk: Option<String>,
 }
 
 /// Local methods
@@ -88,6 +93,7 @@ impl SsoAuth {
             code_response_error: None,
             auth_response: None,
             binding_hash,
+            keyring_pk: None,
         }
     }
 }

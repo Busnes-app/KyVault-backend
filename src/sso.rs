@@ -78,6 +78,7 @@ pub struct OIDCCodeChallenge(String);
     AsRef,
     Deref,
     Display,
+    From,
     Into,
 )]
 #[deref(forward)]
@@ -190,6 +191,7 @@ pub async fn authorize_url(
     client_id: &str,
     raw_redirect_uri: &str,
     binding_hash: Option<String>,
+    keyring: Option<(String, bool)>,
     conn: DbConn,
 ) -> ApiResult<Url> {
     // The desktop app uses the localhost callback when it can't register the custom scheme (AppImage, dev builds)
@@ -209,7 +211,18 @@ pub async fn authorize_url(
         _ => err!(format!("Unsupported client {}", client_id.escape_debug())),
     };
 
-    let (auth_url, sso_auth) = Client::authorize_url(state, client_challenge, redirect_uri, binding_hash).await?;
+    let (mut auth_url, mut sso_auth) =
+        Client::authorize_url(state, client_challenge, redirect_uri, binding_hash).await?;
+    // Hosted keyring start: KyIdentity delivers `#kh=` sealed to this public key (D6: `fresh` re-authenticates).
+    if let Some((keyring_pk, fresh)) = keyring {
+        let mut q = auth_url.query_pairs_mut();
+        q.append_pair("keyring_pk", &keyring_pk);
+        if fresh {
+            q.append_pair("prompt", "login").append_pair("max_age", "0");
+        }
+        drop(q);
+        sso_auth.keyring_pk = Some(keyring_pk);
+    }
     sso_auth.save(&conn).await?;
     Ok(auth_url)
 }
@@ -302,6 +315,7 @@ pub async fn exchange_code(
 
     let org_id = id_extra.org_id.clone().or_else(|| ui_extra.org_id.clone());
     let export_only = id_extra.export_only.or(ui_extra.export_only).unwrap_or(false);
+    let keyring = id_extra.keyring_handoff.clone();
     let is_staff_admin = [id_extra.role.as_deref(), ui_extra.role.as_deref()]
         .into_iter()
         .flatten()
@@ -334,6 +348,7 @@ pub async fn exchange_code(
         issuer,
         subject,
         is_staff_admin,
+        keyring,
     };
 
     if CONFIG.sso_debug_tokens() {

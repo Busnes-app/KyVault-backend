@@ -932,6 +932,11 @@ fn schedule_jobs(pool: db::DbPool) {
                 sched.add(Job::new(CONFIG.purge_incomplete_sso_auth().parse().unwrap(), || {
                     runtime.spawn(db::models::SsoAuth::delete_expired(pool.clone()));
                 }));
+                if CONFIG.is_multi_tenant() {
+                    sched.add(Job::new(CONFIG.purge_incomplete_sso_auth().parse().unwrap(), || {
+                        runtime.spawn(api::core::keyring::purge_expired(pool.clone()));
+                    }));
+                }
             }
 
             // Periodically check for jobs to run. We probably won't need any

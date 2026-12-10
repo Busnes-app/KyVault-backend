@@ -140,6 +140,14 @@ impl Fairing for AppHeaders {
             res.set_raw_header("X-Frame-Options", "SAMEORIGIN");
         }
 
+        // Hosted web vault pages run only scripts that carry integrity metadata (the web build's SRI).
+        if CONFIG.is_multi_tenant()
+            && req.route().is_some_and(|r| matches!(r.name.as_deref(), Some("web_index" | "web_files")))
+            && res.content_type().is_some_and(|ct| ct.is_html())
+        {
+            res.set_raw_header("Integrity-Policy", "blocked-destinations=(script)");
+        }
+
         // Disable cache unless otherwise specified
         if !res.headers().contains("cache-control") {
             res.set_raw_header("Cache-Control", "no-cache, no-store, max-age=0");

@@ -11,14 +11,15 @@ use crate::{
     db::{
         DbConnInner,
         models::{
-            Device, TENANT_STATUS_ACTIVE, Tenant, TenantErasedSubject, TenantPendingDeletion, UserId, committed_bytes,
-            lock_subject, lock_tenant, mark_storage_dirty, release_pending_reservations,
+            Device, TENANT_STATUS_ACTIVE, Tenant, TenantErasedSubject, TenantPendingDeletion, Tombstones, UserId,
+            committed_bytes, delete_devices_with_tombstones, lock_subject, lock_tenant, mark_storage_dirty,
+            release_pending_reservations,
         },
         schema::{
             archives, attachments, auth_requests, ciphers, ciphers_collections, collections, collections_groups,
             devices, emergency_access, event, favorites, folders, folders_ciphers, groups, groups_users, org_policies,
             organization_api_key, organizations, sends, sso_users, tenant_erased_subjects, tenant_pending_deletions,
-            tenant_recovery_bundles, tenants, twofactor, twofactor_incomplete, users, users_collections,
+            tenant_recovery_bundles, tenants, twofactor, twofactor_incomplete, user_keyrings, users, users_collections,
             users_organizations,
         },
     },
@@ -792,7 +793,7 @@ fn erase_personal_data(
         users::table.find(uid).select(users::uuid).for_update().first::<String>(pg).optional()?;
     }
 
-    diesel::delete(devices::table.filter(devices::user_uuid.eq(uid))).execute(conn)?;
+    delete_devices_with_tombstones(conn, &[uid.to_owned()], Tombstones::Anonymous, now)?;
     diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(uid))).execute(conn)?;
     diesel::delete(twofactor_incomplete::table.filter(twofactor_incomplete::user_uuid.eq(uid))).execute(conn)?;
     diesel::delete(auth_requests::table.filter(auth_requests::user_uuid.eq(uid))).execute(conn)?;
@@ -808,6 +809,7 @@ fn erase_personal_data(
     diesel::delete(users_collections::table.filter(users_collections::user_uuid.eq(uid))).execute(conn)?;
     diesel::delete(users_organizations::table.filter(users_organizations::user_uuid.eq(uid))).execute(conn)?;
     diesel::delete(event::table.filter(event::user_uuid.eq(uid).or(event::act_user_uuid.eq(uid)))).execute(conn)?;
+    diesel::delete(user_keyrings::table.find(uid)).execute(conn)?;
     diesel::delete(users::table.find(uid)).execute(conn)?;
     Ok(queued)
 }
@@ -1035,7 +1037,8 @@ fn purge_tenant_rows(
             .load::<String>(pg)?;
     }
     diesel::delete(folders::table.filter(folders::user_uuid.eq_any(u()))).execute(conn)?;
-    diesel::delete(devices::table.filter(devices::user_uuid.eq_any(u()))).execute(conn)?;
+    let tenant_users: Vec<String> = u().load(conn)?;
+    delete_devices_with_tombstones(conn, &tenant_users, Tombstones::Anonymous, now)?;
     diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq_any(u()))).execute(conn)?;
     diesel::delete(twofactor_incomplete::table.filter(twofactor_incomplete::user_uuid.eq_any(u()))).execute(conn)?;
     diesel::delete(
@@ -1050,6 +1053,7 @@ fn purge_tenant_rows(
     .execute(conn)?;
     diesel::delete(sso_users::table.filter(sso_users::user_uuid.eq_any(u()).or(sso_users::tenant_id.eq(tid))))
         .execute(conn)?;
+    diesel::delete(user_keyrings::table.filter(user_keyrings::user_uuid.eq_any(u()))).execute(conn)?;
     diesel::delete(users::table.filter(users::tenant_id.eq(tid))).execute(conn)?;
     diesel::delete(organizations::table.filter(organizations::tenant_id.eq(tid))).execute(conn)?;
     Ok(())
@@ -3992,5 +3996,119 @@ mod tests {
         // While the delete is queued, no upload may reuse the key.
         attachment(c, "att", "c1", "t1");
         assert!(begin(c, "att", 100).is_err());
+    }
+}
+
+/// Spec test 20 on SQLite and, where CI provides it, PostgreSQL.
+#[cfg(all(test, any(sqlite, postgresql)))]
+mod tombstone_tests {
+    use super::*;
+    use crate::{
+        api::core::keyring::db_tests::{CELL, tenant, user},
+        crypto::sha256_hex,
+        db::{TestDb, schema::device_revocations},
+    };
+
+    const ISS: &str = "https://id.example.test";
+
+    fn link(c: &mut DbConnInner, uid: &str, tid: &str) -> String {
+        let subject = format!("sub-{uid}");
+        diesel::insert_into(sso_users::table)
+            .values((
+                sso_users::user_uuid.eq(uid),
+                sso_users::identifier.eq(format_oidc_identifier(ISS, &subject)),
+                sso_users::tenant_id.eq(tid),
+            ))
+            .execute(c)
+            .unwrap();
+        subject
+    }
+
+    /// The tombstone each deleted device's refresh token answers with (`device_revoked`, V5).
+    fn tombstone(c: &mut DbConnInner, device: &str, uid: &str) -> Option<Option<String>> {
+        device_revocations::table
+            .find(sha256_hex(format!("rt-{device}-{uid}").as_bytes()))
+            .select(device_revocations::user_uuid)
+            .first(c)
+            .optional()
+            .unwrap()
+    }
+
+    fn devices_of(c: &mut DbConnInner, uid: &str) -> i64 {
+        devices::table.filter(devices::user_uuid.eq(uid)).count().get_result(c).unwrap()
+    }
+
+    #[test]
+    fn erasure_and_purge_tombstone_every_device_in_the_same_commit() {
+        for db in TestDb::all() {
+            let c = &mut db.open();
+            let (cells, now) = (vec![CELL.to_owned()], chrono::Utc::now().timestamp());
+            let ids = || [get_uuid(), get_uuid()];
+
+            let tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let erased_devices = ids();
+            let erased = user(c, &tid, &[&erased_devices[0], &erased_devices[1]]);
+            let subject = link(c, &erased, &tid);
+            let req = EraseRequest {
+                issuer: ISS.to_owned(),
+                subject,
+                tenant_id: Some(tid.clone()),
+                revision: 1,
+            };
+            erase_user(c, &req, &cells, now).unwrap();
+            for d in &erased_devices {
+                assert_eq!(tombstone(c, d, &erased), Some(None), "erasure keeps no user link");
+            }
+            assert_eq!(devices_of(c, &erased), 0);
+
+            let purged_tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let mut purged = Vec::new();
+            for _ in 0..2 {
+                let devs = ids();
+                let uid = user(c, &purged_tid, &[&devs[0], &devs[1]]);
+                link(c, &uid, &purged_tid);
+                purged.push((uid, devs));
+            }
+            purge_begin(c, &purged_tid, ISS, &cells, now).unwrap();
+            for (uid, devs) in &purged {
+                for d in devs {
+                    assert_eq!(tombstone(c, d, uid), Some(None), "purge keeps no user link");
+                }
+                assert_eq!(devices_of(c, uid), 0);
+            }
+
+            // One commit: a fault after the delete rolls back the tombstones and the delete alike.
+            let devs = ids();
+            let uid = user(c, &tid, &[&devs[0], &devs[1]]);
+            let failed: QueryResult<()> = c.transaction(|c| {
+                delete_devices_with_tombstones(c, &[uid.clone()], Tombstones::KeepUser, naive(now))?;
+                Err(diesel::result::Error::RollbackTransaction)
+            });
+            assert!(failed.is_err());
+            assert_eq!((devices_of(c, &uid), tombstone(c, &devs[0], &uid)), (2, None));
+            // Log out of every session: the tombstone names the user.
+            c.transaction(|c| delete_devices_with_tombstones(c, &[uid.clone()], Tombstones::KeepUser, naive(now)))
+                .unwrap();
+            assert_eq!(tombstone(c, &devs[1], &uid), Some(Some(uid.clone())));
+        }
+    }
+
+    #[test]
+    fn no_device_delete_bypasses_the_tombstones() {
+        fn scan(dir: &std::path::Path, hits: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, hits);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && std::fs::read_to_string(&path).unwrap().contains(concat!("diesel::delete(", "devices::table"))
+                {
+                    hits.push(path.display().to_string());
+                }
+            }
+        }
+        let mut hits = Vec::new();
+        scan(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut hits);
+        assert!(hits.is_empty(), "delete devices only through delete_devices_with_tombstones: {hits:?}");
     }
 }
