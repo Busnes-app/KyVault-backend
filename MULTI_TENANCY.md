@@ -172,7 +172,9 @@ master password. Every route below answers `404` in single-tenant mode.
 - Device deletion (account erasure, tenant purge, deauthorise) goes through
   `delete_devices_with_tombstones`. In the same commit it writes a `device_revocations`
   tombstone (SHA-256 of the refresh token, 100 days), so a deleted device learns it was
-  revoked. A job purges expired tombstones, bindings and step-ups.
+  revoked. A job purges expired tombstones, bindings and step-ups. A refresh JWT that verifies
+  but whose device is gone answers `400 {"error": "invalid_grant", "ky_error": "device_revoked"}`
+  when its tombstone is live; every other refresh failure is unchanged.
 - Web-vault HTML is served with `Integrity-Policy: blocked-destinations=(script)`. The web
   vault's script SRI must be deployed before this server.
 
