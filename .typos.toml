@@ -26,6 +26,8 @@ extend-ignore-re = [
     "AuthRequestResponseRecieved",
     # Bitwarden SDK identifier, misspelled upstream (bitwarden/sdk-internal crates/bitwarden-crypto/src/keys/)
     "(?i)rotateable",
+    # Apple's Simulator device identifier (xcrun simctl), in the stock-iOS gate
+    "(?i)udid",
     # Ignore Punycode/IDN tests
     "xn--.+",
     # Busnes.app brand name
