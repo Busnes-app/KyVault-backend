@@ -253,6 +253,9 @@ func (e *env) stepUp(t *testing.T, base, token, challenge string, claims map[str
 		q.Get("max_age") != "0" || q.Get("acr_values") != mfaACR || q.Get("nonce") == "" || q.Get("code_challenge") == "" {
 		t.Fatalf("step-up authorize URL lacks a fresh MFA login: %s", started.AuthorizeURL)
 	}
+	if _, set := claims["auth_time"]; !set {
+		claims = with(claims, "auth_time", time.Now().Unix()) // signed in just now, after the start
+	}
 	e.kyid.signIn(claims)
 	get := func(u, cookie string) *http.Response {
 		req, err := http.NewRequest("GET", u, nil)
@@ -283,9 +286,9 @@ func (e *env) stepUp(t *testing.T, base, token, challenge string, claims map[str
 	return ""
 }
 
-// factorClaims are a fresh KyIdentity sign-in for sub with amr and acr.
+// factorClaims are a KyIdentity sign-in with amr and acr; stepUp stamps auth_time when it happens.
 func factorClaims(c map[string]any, acr string, amr ...string) map[string]any {
-	return with(with(with(c, "acr", acr), "amr", amr), "auth_time", time.Now().Unix())
+	return with(with(c, "acr", acr), "amr", amr)
 }
 
 func with2(h map[string]string, key, v string) map[string]string {
