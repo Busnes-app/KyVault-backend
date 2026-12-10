@@ -335,6 +335,18 @@ type kyid struct {
 	signIns []map[string]any          // claims for the next /authorize calls, in order
 	codes   map[string]oidcGrant      // authorization code -> grant
 	access  map[string]map[string]any // access token -> userinfo claims
+	// browserBase, when set, is the authorize endpoint's origin in discovery: a browser that
+	// cannot resolve kyidHost (the iOS Simulator) reaches KyIdentity there.
+	browserBase string
+}
+
+func (k *kyid) authorizeBase() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.browserBase != "" {
+		return k.browserBase
+	}
+	return issuer
 }
 
 func (k *kyid) setOrg(id, status string, enabled bool, region string) {
@@ -517,7 +529,7 @@ func tlsFiles(t *testing.T, dir string) (caFile string, cert tls.Certificate) {
 	leafTpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "127.0.0.1"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
-		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, DNSNames: []string{kyidHost}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, DNSNames: []string{kyidHost, "localhost"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		KeyUsage: x509.KeyUsageDigitalSignature,
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTpl, ca, &leafKey.PublicKey, caKey)
@@ -526,6 +538,17 @@ func tlsFiles(t *testing.T, dir string) (caFile string, cert tls.Certificate) {
 	}
 	caFile = filepath.Join(dir, "ca.pem")
 	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The leaf as PEM too, for a replica that serves TLS itself (the stock-iOS gate).
+	leafKeyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "leaf.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "leaf-key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: leafKeyDER}), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return caFile, tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}

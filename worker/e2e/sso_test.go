@@ -41,7 +41,7 @@ func (k *kyid) oidcRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, 200, map[string]any{
 			"issuer":                                issuer,
-			"authorization_endpoint":                issuer + "/authorize",
+			"authorization_endpoint":                k.authorizeBase() + "/authorize",
 			"token_endpoint":                        issuer + "/token",
 			"userinfo_endpoint":                     issuer + "/userinfo",
 			"jwks_uri":                              issuer + "/.well-known/jwks.json",

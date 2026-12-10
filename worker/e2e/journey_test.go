@@ -47,7 +47,8 @@ func signedIn(t *testing.T, r resp) tokenAnswer {
 }
 
 // onboard is a member's first sign-in: KyIdentity SSO provisions the account, then the client
-// sets the master password and uploads its keys, wrapped as a Bitwarden client wraps them.
+// sets it up the hosted way (spec §2.3: stock set-password is refused) and keeps a master
+// password only, as a Bitwarden client would have wrapped it.
 func (e *env) onboard(t *testing.T, m *member) {
 	t.Helper()
 	tok := signedIn(t, e.ssoSignIn(t, r1, m.claims(), m.device()))
@@ -55,6 +56,19 @@ func (e *env) onboard(t *testing.T, m *member) {
 	if e.str(t, "SELECT tenant_id FROM users WHERE uuid = $1", m.uuid) != m.org {
 		t.Fatalf("%s provisioned outside org %s", m.email, m.org)
 	}
+	e.keyringSetup(t, r1, tok.AccessToken, m, true)
+	if r := call(t, "DELETE", r1+"/api/tenancy/keyring/wrap", bearer(tok.AccessToken),
+		[]byte(`{"masterPasswordHash":"`+masterPasswordHash(masterKey(m.password, m.email, kdfIterations), m.password)+`"}`)); r.code != 200 {
+		t.Fatalf("remove keyring wrap for %s: %d %s", m.email, r.code, r.body)
+	}
+}
+
+// keyringSetup is a hosted first open through POST /api/tenancy/keyring/initialize, then, with
+// m.password set, the optional master password (§3.2). Only the proofs are seeded: the
+// one-shot allowance a delivered keyring handoff grants, and a verified KyIdentity step-up.
+// Every key write goes through the real routes.
+func (e *env) keyringSetup(t *testing.T, base, token string, m *member, withPassword bool) {
+	t.Helper()
 	m.userKey = make([]byte, 64)
 	_, _ = rand.Read(m.userKey)
 	rk, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -63,18 +77,33 @@ func (e *env) onboard(t *testing.T, m *member) {
 	must(t, err)
 	pub, err := x509.MarshalPKIXPublicKey(&rk.PublicKey)
 	must(t, err)
-	mk := masterKey(m.password, m.email, kdfIterations)
+	// keyring/1 envelope shape: 0x01 | key_version (BE) | nonce | AES-GCM(user key) | tag. The
+	// vault stores it opaquely; no stock client reads it.
+	envelope := make([]byte, 97)
+	_, _ = rand.Read(envelope)
+	copy(envelope, []byte{1, 0, 0, 0, 1})
+	e.exec(t, `INSERT INTO sso_key_setup (device_uuid, user_uuid, expires_at)
+		VALUES ($1, $2, (now() AT TIME ZONE 'utc') + interval '1 minute')`, m.device(), m.uuid)
 	body, _ := json.Marshal(map[string]any{
-		"kdf": 0, "kdfIterations": kdfIterations,
-		"key":                encString(stretch(mk), m.userKey),
-		"masterPasswordHash": masterPasswordHash(mk, m.password),
-		"keys": map[string]string{
-			"encryptedPrivateKey": encString(m.userKey, m.privateKey),
-			"publicKey":           std.EncodeToString(pub),
-		},
+		"keyringUserKey": std.EncodeToString(envelope), "keyVersion": 1,
+		"publicKey": std.EncodeToString(pub), "encryptedPrivateKey": encString(m.userKey, m.privateKey),
 	})
-	if r := call(t, "POST", r1+"/api/accounts/set-password", bearer(tok.AccessToken), body); r.code != 200 {
-		t.Fatalf("set-password for %s: %d %s", m.email, r.code, r.body)
+	if r := call(t, "POST", base+"/api/tenancy/keyring/initialize", bearer(token), body); r.code != 200 {
+		t.Fatalf("keyring initialize for %s: %d %s", m.email, r.code, r.body)
+	}
+	if !withPassword {
+		return
+	}
+	e.exec(t, `INSERT INTO sso_stepup (device_uuid, user_uuid, state, verifier, verified, created_at, expires_at)
+		VALUES ($1, $2, 'kykeyring.e2e', 'v', TRUE, now() AT TIME ZONE 'utc', (now() AT TIME ZONE 'utc') + interval '5 minutes')`,
+		m.device(), m.uuid)
+	mk := masterKey(m.password, m.email, kdfIterations)
+	body, _ = json.Marshal(map[string]any{
+		"kdf": 0, "kdfIterations": kdfIterations,
+		"key": encString(stretch(mk), m.userKey), "masterPasswordHash": masterPasswordHash(mk, m.password),
+	})
+	if r := call(t, "POST", base+"/api/tenancy/keyring/master-password", bearer(token), body); r.code != 200 {
+		t.Fatalf("keyring master password for %s: %d %s", m.email, r.code, r.body)
 	}
 }
 
