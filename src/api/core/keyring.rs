@@ -36,7 +36,7 @@ use crate::{
 };
 
 pub const FINISH_SETUP: &str = "Finish setting up Krotri Vault in the web vault or the Krotri Vault app.";
-/// The `403` message the web vault keys on to open the KyIdentity step-up (MULTI_TENANCY.md).
+/// The `400` message the web vault keys on to open the KyIdentity step-up (MULTI_TENANCY.md).
 pub const STEP_UP_REQUIRED: &str = "Confirm it's you with Krotri Account to continue";
 /// The step-up result page's script: same-origin, so the vault's CSP allows it.
 pub const STEP_UP_SCRIPT: &str = "window.opener&&window.opener.postMessage({type:\"ky-keyring-step-up\",\
@@ -75,7 +75,7 @@ impl<'r> FromRequest<'r> for Hosted {
 /// Hosted: a stock client never writes the first key of an account (spec §2.3).
 pub fn refuse_stock_first_key(hosted: bool, user: &User) -> EmptyResult {
     if hosted && user.is_uninitialised() {
-        err_code!(FINISH_SETUP, 403)
+        err_code!(FINISH_SETUP, 400)
     }
     Ok(())
 }
@@ -412,7 +412,7 @@ fn initialize_hosted_account(
 ) -> EmptyResult {
     write_tx(conn, |c| {
         if !consume_proof(c, device, user, Proof::AllowanceOrStepUp, now)? {
-            err_code!(STEP_UP_REQUIRED, 403)
+            err_code!(STEP_UP_REQUIRED, 400)
         }
         let set = diesel::update(users::table.find(user).filter(uninitialised!()))
             .set((
@@ -550,7 +550,7 @@ fn set_master_password_tx(conn: &mut DbConnInner, device: &str, user: &User, now
     let uid = user.uuid.to_string();
     write_tx(conn, |c| {
         if !consume_proof(c, device, &uid, Proof::StepUp, now)? {
-            err_code!(STEP_UP_REQUIRED, 403)
+            err_code!(STEP_UP_REQUIRED, 400)
         }
         let set = diesel::update(
             users::table
@@ -1077,6 +1077,15 @@ pub(crate) mod db_tests {
         r.map_err(|e| e.error_code())
     }
 
+    /// Status and text: the web vault keys on both, and stock clients sign out on any 401/403.
+    fn answer<T>(r: Result<T, Error>) -> Result<T, (u16, String)> {
+        r.map_err(|e| (e.error_code(), e.message().to_owned()))
+    }
+
+    fn step_up_required() -> Result<(), (u16, String)> {
+        Err((400, STEP_UP_REQUIRED.to_owned()))
+    }
+
     /// Spec test 5 and 15 (server half): single use, 60 s, device-bound; export-only expectations.
     #[test]
     fn binding_is_single_use_device_bound_and_short_lived() {
@@ -1146,19 +1155,22 @@ pub(crate) mod db_tests {
             // "Continue without encryption key": not delivered, no allowance, initialize needs a step-up.
             record_binding_tx(c, &d, &uid, "{}", false, now).unwrap();
             assert_eq!(claim_binding_tx(c, &d, &uid, false, now).unwrap().map(|r| r.2), Some(false));
-            assert_eq!(code(initialize_hosted_account(c, &d, &uid, &keys(1), now)), Err(403));
+            assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &keys(1), now)), step_up_required());
             // An export-only claim grants none.
             record_binding_tx(c, &d, &uid, "{}", true, now).unwrap();
             assert_eq!(claim_binding_tx(c, &d, &uid, true, now).unwrap().map(|r| r.2), Some(false));
-            assert_eq!(code(initialize_hosted_account(c, &d, &uid, &keys(1), now)), Err(403));
+            assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &keys(1), now)), step_up_required());
             // Expired after 60 s.
             grant(c, &d, &uid, now);
-            assert_eq!(code(initialize_hosted_account(c, &d, &uid, &keys(1), now + TimeDelta::seconds(61))), Err(403));
+            assert_eq!(
+                answer(initialize_hosted_account(c, &d, &uid, &keys(1), now + TimeDelta::seconds(61))),
+                step_up_required()
+            );
             // Delivered: one write, then none.
             grant(c, &d, &uid, now);
             assert_eq!(code(initialize_hosted_account(c, &d, &uid, &keys(1), now)), Ok(()));
             assert_eq!(wrap_of(c, &uid), Some(envelope(1)));
-            assert_eq!(code(initialize_hosted_account(c, &d, &uid, &keys(2), now)), Err(403));
+            assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &keys(2), now)), step_up_required());
             // An initialised account gets no allowance, and a step-up cannot overwrite it.
             record_binding_tx(c, &d, &uid, "{}", true, now).unwrap();
             assert_eq!(claim_binding_tx(c, &d, &uid, false, now).unwrap().map(|r| r.2), Some(false));
@@ -1187,7 +1199,11 @@ pub(crate) mod db_tests {
             let d = get_uuid();
             let uid = user(c, &tid, &[&d]);
             let fresh = load(c, &uid);
-            assert_eq!(code(refuse_stock_first_key(true, &fresh)), Err(403), "set-password, keys and user-key-id");
+            assert_eq!(
+                answer(refuse_stock_first_key(true, &fresh)),
+                Err((400, FINISH_SETUP.to_owned())),
+                "set-password, keys and user-key-id"
+            );
             assert_eq!(code(refuse_stock_first_key(false, &fresh)), Ok(()), "single-tenant unchanged");
             assert!(!fresh.check_valid_password("") && !fresh.check_valid_password("hash"));
             assert!(fresh.is_uninitialised(), "the refusal wrote nothing");
@@ -1221,9 +1237,9 @@ pub(crate) mod db_tests {
             let mut with_password = load(c, &uid);
             with_password.password_hash = vec![9u8; 32];
             with_password.akey = "akey".into();
-            assert_eq!(code(set_master_password_tx(c, &d, &with_password, now)), Err(403), "no step-up");
+            assert_eq!(answer(set_master_password_tx(c, &d, &with_password, now)), step_up_required(), "no step-up");
             verified_step_up(c, &d, &uid, now - TimeDelta::seconds(STEP_UP_SECS + 1));
-            assert_eq!(code(set_master_password_tx(c, &d, &with_password, now)), Err(403), "stale step-up");
+            assert_eq!(answer(set_master_password_tx(c, &d, &with_password, now)), step_up_required(), "stale step-up");
             verified_step_up(c, &d, &uid, now);
             assert_eq!(code(set_master_password_tx(c, &d, &with_password, now)), Ok(()));
             verified_step_up(c, &d, &uid, now);
@@ -1277,7 +1293,7 @@ pub(crate) mod db_tests {
                             Racer::StockKeys => {
                                 let user = load(&mut conn, &uid);
                                 if refuse_stock_first_key(true, &user).is_err() {
-                                    return (tag, Err(403));
+                                    return (tag, Err(400));
                                 }
                                 let n = insert_keypair_tx(&mut conn, &user.uuid, "stamp", "evil", "evil", now).unwrap();
                                 (
@@ -1300,7 +1316,7 @@ pub(crate) mod db_tests {
                 let loser = results.iter().find(|r| r.0 != winner).unwrap().1;
                 if b == Racer::StockKeys {
                     // Refused before initialize commits, or insert-only after it: never a write.
-                    assert!(winner == 1 && matches!(loser, Err(403 | 400)), "{results:?}");
+                    assert!(winner == 1 && matches!(loser, Err(400)), "{results:?}");
                 } else {
                     assert_eq!(loser, Err(409), "{results:?}");
                 }
