@@ -84,10 +84,11 @@ Two processes share one PostgreSQL database:
   the old ciphertext, as stored and never decrypted, as a revision (`cipher_revisions`): the last 5
   per item, none older than 30 days, and at most one per 24 hours, so a burst of edits cannot push
   every good copy out. It is written in the same transaction as the overwrite and counts against the
-  org's storage (an edit that fits goes through without a revision when the pool has no room for
-  both). `GET /api/ciphers/<id>/revisions` lists them and `POST
-  /api/ciphers/<id>/revisions/<rev>/restore` puts one back (owner or writer of the item; no step-up,
-  it only reinstates data the user had). Permanent delete, erasure and purge drop them, and a key
+  org's storage; an overwrite that cannot fit its revision is refused, net of what pruning frees, so
+  a full pool never costs the only copy. `GET /api/ciphers/<id>/revisions` lists them and `POST
+  /api/ciphers/<id>/revisions/<rev>/restore` puts one back after a KyIdentity factor step-up (owner or
+  writer of the item). The restore keeps what it replaces as a revision, so it can be undone, and the
+  step-up is what stops a stolen session using restores to push the good copies out. Permanent delete, erasure and purge drop them, and a key
   rotation or an org share does too, as older copies would no longer open. An attachment upload
   ticket (`POST /api/ciphers/<id>/attachment/<attachment>`) works once: a populated attachment
   answers `409`. Replacing one is a new attachment plus a step-up-gated delete of the old one.

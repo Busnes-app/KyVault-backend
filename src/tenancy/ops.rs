@@ -3344,27 +3344,95 @@ mod tests {
     }
 
     #[test]
-    fn a_full_pool_refuses_the_edit_but_never_for_the_revision_alone() {
-        use crate::db::models::Cipher;
+    fn a_full_pool_refuses_an_overwrite_that_cannot_keep_its_revision() {
+        use crate::db::models::{Cipher, REVISION_MIN_GAP_SECS, REVISIONS_KEPT};
 
         let c = &mut test_sqlite_conn();
         let served = cells();
         active_tenant(c, "t1");
         user(c, "u1", "t1", "sub1");
         cipher(c, "c1", Some("u1"), None, "t1");
+        let set_ceiling = |c: &mut DbConnInner, ceiling: i64| {
+            diesel::update(tenants::table.find("t1"))
+                .set((
+                    tenants::storage_ceiling_bytes.eq(ceiling),
+                    tenants::storage_grant_expires_at.eq(Some(NOW + 300)),
+                ))
+                .execute(c)
+                .unwrap();
+        };
+        let overwrite = |c: &mut DbConnInner, data: String, at: i64| {
+            diesel::update(tenants::table.find("t1"))
+                .set((
+                    tenants::authority_refreshed_at.eq(Some(at)),
+                    tenants::storage_grant_expires_at.eq(Some(at + 300)),
+                ))
+                .execute(c)
+                .unwrap();
+            let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
+            item.data = data;
+            Tenant::save_ciphers_enforcing_grant_inner(c, "t1", &[item], &[], &[], 900, &served, 10, at)
+        };
+        // Room for the edit alone but not for a copy of the old ciphertext as well: refused, and
+        // the stored ciphertext is untouched.
         let used = committed_bytes(c, "t1").unwrap();
-        // Room for the edit, none for a copy of the old ciphertext as well.
+        set_ceiling(c, used + 4);
+        assert!(overwrite(c, "0123456789abcd".to_owned(), NOW).is_err());
+        let kept: String = ciphers::table.find("c1").select(ciphers::data).first(c).unwrap();
+        assert_eq!(kept, "0123456789");
+        assert_eq!(cipher_revisions::table.count().get_result::<i64>(c).unwrap(), 0);
+
+        // With room for both it goes through and keeps the copy.
+        set_ceiling(c, used + 1000);
+        overwrite(c, "0123456789abcd".to_owned(), NOW).unwrap();
+        assert_eq!(cipher_revisions::table.count().get_result::<i64>(c).unwrap(), 1);
+
+        // Fill the item's revision places, then fill the pool exactly: a same-size overwrite
+        // still fits, because the oldest revision it pushes out pays for the new one.
+        let gap = REVISION_MIN_GAP_SECS;
+        for n in 2..=REVISIONS_KEPT + 1 {
+            overwrite(c, format!("{n:0>14}"), NOW + gap * n).unwrap();
+        }
+        assert_eq!(cipher_revisions::table.count().get_result::<i64>(c).unwrap(), REVISIONS_KEPT);
+        let full = committed_bytes(c, "t1").unwrap();
+        set_ceiling(c, full);
+        let at = NOW + gap * (REVISIONS_KEPT + 3);
+        overwrite(c, "z".repeat(14), at).unwrap();
+        assert_eq!(cipher_revisions::table.count().get_result::<i64>(c).unwrap(), REVISIONS_KEPT);
+        // A larger one does not.
+        assert!(overwrite(c, "y".repeat(40), at + gap).is_err());
+    }
+
+    #[test]
+    fn a_restore_keeps_what_it_replaces_inside_the_spacing_window() {
+        use crate::db::models::{Cipher, HostedBatchExtras};
+
+        let c = &mut test_sqlite_conn();
+        let served = cells();
+        active_tenant(c, "t1");
+        user(c, "u1", "t1", "sub1");
+        cipher(c, "c1", Some("u1"), None, "t1");
         diesel::update(tenants::table.find("t1"))
-            .set((tenants::storage_ceiling_bytes.eq(used + 4), tenants::storage_grant_expires_at.eq(Some(NOW + 300))))
+            .set((tenants::storage_ceiling_bytes.eq(1_000_000), tenants::storage_grant_expires_at.eq(Some(NOW + 300))))
             .execute(c)
             .unwrap();
-        let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
-        item.data = "0123456789abcd".to_owned();
-        Tenant::save_ciphers_enforcing_grant_inner(c, "t1", &[item], &[], &[], 900, &served, 10, NOW).unwrap();
-        assert_eq!(cipher_revisions::table.count().get_result::<i64>(c).unwrap(), 0);
-        let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
-        item.data = "x".repeat(100);
-        assert!(Tenant::save_ciphers_enforcing_grant_inner(c, "t1", &[item], &[], &[], 900, &served, 10, NOW).is_err());
+        let write = |c: &mut DbConnInner, data: &str, force: bool| {
+            let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
+            item.data = data.to_owned();
+            let extras = HostedBatchExtras {
+                force_revision: force,
+                ..Default::default()
+            };
+            Tenant::save_hosted_import_inner(c, "t1", &[item], &[], extras, 900, &served, 10, NOW)
+        };
+        write(c, "edited", false).unwrap();
+        write(c, "edited again", false).unwrap();
+        assert_eq!(cipher_revisions::table.count().get_result::<i64>(c).unwrap(), 1);
+        // Putting the first version back inside the window keeps "edited again".
+        write(c, "0123456789", true).unwrap();
+        let mut held: Vec<String> = cipher_revisions::table.select(cipher_revisions::data).load(c).unwrap();
+        held.sort();
+        assert_eq!(held, ["0123456789", "edited again"]);
     }
 
     #[test]

@@ -952,7 +952,9 @@ impl Tenant {
                 // An overwrite keeps the old ciphertext as a revision, which counts as growth.
                 if let Some(old) = existing
                     && CipherRevision::differs(&old, cipher)
-                    && CipherRevision::due_tx(conn, &old.uuid, now_ts).map_res("Error checking cipher revisions")?
+                    && (extras.force_revision
+                        || CipherRevision::due_tx(conn, &old.uuid, now_ts)
+                            .map_res("Error checking cipher revisions")?)
                 {
                     revised.push(old);
                 }
@@ -981,15 +983,19 @@ impl Tenant {
                 delta_bytes = delta_bytes.saturating_add(growth);
                 att_exists.push(exists);
             }
-            let revision_bytes = revised.iter().fold(0i64, |sum, old| sum.saturating_add(old.storage_bytes()));
-            if delta_bytes.saturating_add(revision_bytes) > 0 {
+            // A revision is never skipped to fit: the overwrite is refused instead. What pruning
+            // frees counts against it, so an edit of the same size still fits a full pool.
+            let mut revision_net = 0i64;
+            for old in &revised {
+                let freed = CipherRevision::pruned_bytes_tx(conn, &old.uuid, now_ts)
+                    .map_res("Error checking cipher revisions")?;
+                revision_net = revision_net.saturating_add(old.storage_bytes().saturating_sub(freed));
+            }
+            let growth = delta_bytes.saturating_add(revision_net);
+            if growth > 0 {
                 let committed = committed_bytes(conn, tid).map_res("Error checking tenant storage")?;
-                if !tenant.can_grow_storage(committed, delta_bytes.saturating_add(revision_bytes), now_ts) {
-                    // A full pool must not block an edit that fits: it goes without a revision.
-                    if delta_bytes > 0 && !tenant.can_grow_storage(committed, delta_bytes, now_ts) {
-                        err_code!("Organization storage quota exceeded or grant expired", 403);
-                    }
-                    revised.clear();
+                if !tenant.can_grow_storage(committed, growth, now_ts) {
+                    err_code!("Organization storage quota exceeded or grant expired", 403);
                 }
             }
 
@@ -1032,6 +1038,7 @@ impl Tenant {
         ciphers: &[Cipher],
         attachments: &[Attachment],
         links: &[(CipherId, CollectionId)],
+        force_revision: bool,
         conn: &DbConn,
     ) -> EmptyResult {
         Self::save_hosted_import(
@@ -1040,6 +1047,7 @@ impl Tenant {
             attachments,
             HostedBatchExtras {
                 collection_links: links,
+                force_revision,
                 ..Default::default()
             },
             conn,
@@ -1087,6 +1095,8 @@ pub struct HostedBatchExtras<'a> {
     pub collections: &'a [Collection],
     pub folder_links: &'a [(CipherId, FolderId)],
     pub collection_links: &'a [(CipherId, CollectionId)],
+    /// Keep the replaced ciphertext even inside the spacing window (a step-up-gated restore).
+    pub force_revision: bool,
 }
 
 pub fn upsert_cipher_tx(conn: &mut DbConnInner, cipher: &Cipher) -> EmptyResult {

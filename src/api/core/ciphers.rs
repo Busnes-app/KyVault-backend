@@ -946,13 +946,14 @@ async fn get_cipher_revisions(cipher_id: CipherId, headers: Headers, conn: DbCon
     Ok(Json(json!({ "data": revisions, "object": "list", "continuationToken": null })))
 }
 
-/// Hosted only: puts a kept revision back as the item. What it replaces becomes a revision
-/// itself, so a restore can be undone. It needs no step-up: it only reinstates data the user
-/// already had and drops nothing.
+/// Hosted only: puts a kept revision back as the item, after a KyIdentity factor step-up. What it
+/// replaces becomes a revision itself (even inside the spacing window), so a restore can be undone.
+/// The step-up is what stops a stolen session using restores to push the good copies out.
 #[post("/ciphers/<cipher_id>/revisions/<revision_id>/restore")]
 async fn restore_cipher_revision(
     cipher_id: CipherId,
     revision_id: String,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
@@ -961,6 +962,14 @@ async fn restore_cipher_revision(
     let Some(revision) = CipherRevision::find(&revision_id, &cipher.uuid, &conn).await else {
         err_code!("Revision doesn't exist", Status::NotFound.code)
     };
+    step_up::require(
+        format!("cipher.restore-revision:{cipher_id}:{revision_id}"),
+        &grant,
+        &headers.user.uuid,
+        &headers.device.uuid,
+        &conn,
+    )
+    .await?;
     // Attachment keys are wrapped with the item key in use when they were saved.
     if revision.key != cipher.key && !Attachment::find_by_cipher(&cipher.uuid, &conn).await.is_empty() {
         err_code!("This revision used another item key and the item has attachments", Status::Conflict.code);
@@ -972,7 +981,7 @@ async fn restore_cipher_revision(
     cipher.data = revision.data;
     cipher.password_history = revision.password_history;
     cipher.key = revision.key;
-    cipher.save_with_attachments(&[], &conn).await?;
+    cipher.save_forcing_revision(&conn).await?;
     notify_cipher_saved(&cipher, UpdateType::SyncCipherUpdate, false, None, &headers, &conn, &nt).await;
     Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
 }

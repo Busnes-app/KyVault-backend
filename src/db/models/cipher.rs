@@ -486,6 +486,7 @@ impl Cipher {
                 collections,
                 folder_links,
                 collection_links,
+                force_revision: false,
             },
             conn,
         )
@@ -512,6 +513,21 @@ impl Cipher {
         collections: &[CollectionId],
         conn: &DbConn,
     ) -> EmptyResult {
+        self.save_inner(attachments, collections, false, conn).await
+    }
+
+    /// Hosted restore of a revision: the ciphertext it replaces is kept even inside the spacing window.
+    pub async fn save_forcing_revision(&mut self, conn: &DbConn) -> EmptyResult {
+        self.save_inner(&[], &[], true, conn).await
+    }
+
+    async fn save_inner(
+        &mut self,
+        attachments: &[Attachment],
+        collections: &[CollectionId],
+        force_revision: bool,
+        conn: &DbConn,
+    ) -> EmptyResult {
         self.updated_at = Utc::now().naive_utc();
         let links: Vec<(CipherId, CollectionId)> = collections.iter().map(|c| (self.uuid.clone(), c.clone())).collect();
 
@@ -524,6 +540,7 @@ impl Cipher {
                 std::slice::from_ref(self),
                 attachments,
                 &links,
+                force_revision,
                 conn,
             )
             .await?;

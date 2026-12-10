@@ -776,14 +776,20 @@ func TestLiveHostedJourney(t *testing.T) {
 		if r := call(t, "POST", r1+"/api/ciphers/"+four+"/revisions/"+revs[0].ID+"/restore", bearer(carolTok), nil); r.code == 200 {
 			t.Fatal("another member restored a revision")
 		}
-		if r := call(t, "POST", r1+"/api/ciphers/"+four+"/revisions/"+revs[0].ID+"/restore", bearer(tok), nil); r.code != 200 {
+		restorePath := r1 + "/api/ciphers/" + four + "/revisions/" + revs[0].ID + "/restore"
+		ch = refusedChallenge(t, call(t, "POST", restorePath, bearer(tok), nil))
+		if e.stepUp(t, r1, tok, ch, good(), true) != "ok" {
+			t.Fatal("restore step-up")
+		}
+		if r := call(t, "POST", restorePath, withGrant(ch), nil); r.code != 200 {
 			t.Fatalf("restore: %d %s", r.code, r.body)
 		}
 		if got := items(t, call(t, "GET", r1+"/api/sync", bearer(tok), nil), alice.userKey)[four]; got != "attachment holder" {
 			t.Fatalf("restored item reads %q", got)
 		}
-		if e.num(t, "SELECT count(*) FROM cipher_revisions WHERE cipher_uuid = $1", four) != 1 {
-			t.Fatal("revision count before delete")
+		// The ciphertext the restore replaced is kept too, so the restore can be undone.
+		if e.num(t, "SELECT count(*) FROM cipher_revisions WHERE cipher_uuid = $1", four) != 2 {
+			t.Fatal("a restore did not keep what it replaced")
 		}
 		// Leave alice's vault as the export below expects it.
 		ch = refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+four, bearer(tok), nil))

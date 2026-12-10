@@ -66,6 +66,31 @@ impl CipherRevision {
         Ok(newest.is_none_or(|t| t.and_utc().timestamp() + REVISION_MIN_GAP_SECS <= now_ts))
     }
 
+    /// Bytes `keep_tx` would drop for `cipher_uuid` if it ran at `now_ts`, so admission can count
+    /// the net growth of a new revision.
+    pub fn pruned_bytes_tx(conn: &mut DbConnInner, cipher_uuid: &CipherId, now_ts: i64) -> QueryResult<i64> {
+        let cutoff = ts(now_ts - REVISION_MAX_AGE_SECS);
+        let existing: Vec<Self> = cipher_revisions::table
+            .filter(cipher_revisions::cipher_uuid.eq(cipher_uuid))
+            .order((cipher_revisions::created_at.desc(), cipher_revisions::id.desc()))
+            .load(conn)?;
+        // The new revision takes one of the kept places.
+        let room = usize::try_from(REVISIONS_KEPT - 1).unwrap_or(0);
+        let mut live = 0;
+        let mut freed = 0i64;
+        for r in existing {
+            if r.created_at < cutoff {
+                freed = freed.saturating_add(r.storage_bytes());
+            } else {
+                live += 1;
+                if live > room {
+                    freed = freed.saturating_add(r.storage_bytes());
+                }
+            }
+        }
+        Ok(freed)
+    }
+
     /// Stores `old` as a revision of itself, then drops revisions past the age or count bound.
     pub fn keep_tx(conn: &mut DbConnInner, old: &Cipher, tid: &str, now_ts: i64) -> EmptyResult {
         let row = Self {
