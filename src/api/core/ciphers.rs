@@ -27,12 +27,13 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            Archive, Attachment, AttachmentId, Cipher, CipherId, Collection, CollectionCipher, CollectionGroup,
-            CollectionId, CollectionUser, EventType, Favorite, Folder, FolderCipher, FolderId, Group, KeyId,
-            Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType, Send, User, UserId,
+            Archive, Attachment, AttachmentId, Cipher, CipherId, CipherRevision, Collection, CollectionCipher,
+            CollectionGroup, CollectionId, CollectionUser, EventType, Favorite, Folder, FolderCipher, FolderId, Group,
+            KeyId, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType, Send, User,
+            UserId,
         },
     },
-    util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
+    util::{NumberOrString, deser_opt_nonempty_str, format_date, save_temp_file},
 };
 
 use super::{folders::FolderData, sends::SIZE_525_MB};
@@ -77,6 +78,8 @@ pub fn routes() -> Vec<Route> {
         post_cipher_partial,
         put_cipher,
         put_cipher_partial,
+        get_cipher_revisions,
+        restore_cipher_revision,
         delete_cipher_post,
         delete_cipher_post_admin,
         delete_cipher_put,
@@ -916,6 +919,82 @@ async fn put_cipher(
     Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
 }
 
+/// Hosted only: the ciphertext an item had before its last overwrites, newest first. The server
+/// keeps these opaque, so the client decrypts them with the same keys as the item.
+#[get("/ciphers/<cipher_id>/revisions")]
+async fn get_cipher_revisions(cipher_id: CipherId, headers: Headers, conn: DbConn) -> JsonResult {
+    let cipher = revisable_cipher(&cipher_id, &headers, &conn).await?;
+    let revisions: Vec<Value> = CipherRevision::find_by_cipher(&cipher.uuid, &conn)
+        .await
+        .into_iter()
+        .map(|r| {
+            let json = |s: &Option<String>| s.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
+            json!({
+                "id": r.id,
+                "revisionDate": format_date(&r.created_at),
+                "type": r.atype,
+                "name": r.name,
+                "notes": r.notes,
+                "key": r.key,
+                "fields": json(&r.fields),
+                "passwordHistory": json(&r.password_history),
+                "data": serde_json::from_str::<Value>(&r.data).ok(),
+                "object": "cipherRevision",
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "data": revisions, "object": "list", "continuationToken": null })))
+}
+
+/// Hosted only: puts a kept revision back as the item. What it replaces becomes a revision
+/// itself, so a restore can be undone. It needs no step-up: it only reinstates data the user
+/// already had and drops nothing.
+#[post("/ciphers/<cipher_id>/revisions/<revision_id>/restore")]
+async fn restore_cipher_revision(
+    cipher_id: CipherId,
+    revision_id: String,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let mut cipher = revisable_cipher(&cipher_id, &headers, &conn).await?;
+    let Some(revision) = CipherRevision::find(&revision_id, &cipher.uuid, &conn).await else {
+        err_code!("Revision doesn't exist", Status::NotFound.code)
+    };
+    // Attachment keys are wrapped with the item key in use when they were saved.
+    if revision.key != cipher.key && !Attachment::find_by_cipher(&cipher.uuid, &conn).await.is_empty() {
+        err_code!("This revision used another item key and the item has attachments", Status::Conflict.code);
+    }
+    cipher.atype = revision.atype;
+    cipher.name = revision.name;
+    cipher.notes = revision.notes;
+    cipher.fields = revision.fields;
+    cipher.data = revision.data;
+    cipher.password_history = revision.password_history;
+    cipher.key = revision.key;
+    cipher.save_with_attachments(&[], &conn).await?;
+    notify_cipher_saved(&cipher, UpdateType::SyncCipherUpdate, false, None, &headers, &conn, &nt).await;
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
+}
+
+async fn revisable_cipher(cipher_id: &CipherId, headers: &Headers, conn: &DbConn) -> ApiResult<Cipher> {
+    if !CONFIG.is_multi_tenant() {
+        err_code!("Item history is only kept on the hosted service", Status::NotFound.code)
+    }
+    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
+        err!("Cipher doesn't exist")
+    };
+    crate::tenancy::ensure_same_tenant(
+        headers.user.tenant_id.as_deref(),
+        cipher.tenant_id.as_deref(),
+        "cipher_revisions",
+    )?;
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid, conn).await {
+        err!("Cipher is not write accessible")
+    }
+    Ok(cipher)
+}
+
 #[post("/ciphers/<cipher_id>/partial", data = "<data>")]
 async fn post_cipher_partial(
     cipher_id: CipherId,
@@ -1378,6 +1457,10 @@ async fn share_cipher(
         apply_cipher_data(&mut cipher, data.cipher, headers, Some(&shared_to_collections), &[], conn, UpdateType::None)
             .await?;
     cipher.save_linked(&follow_up.rotated, &shared_to_collections, conn).await?;
+    if CONFIG.is_multi_tenant() {
+        // Older copies are under the user's key, which no longer opens the shared item.
+        CipherRevision::delete_all_by_cipher(&cipher.uuid, conn).await?;
+    }
     let transfer_cipher = follow_up.transfer_cipher;
     // UpdateType::None: the notification below goes out once, with the collections linked.
     finish_cipher_save(&cipher, follow_up, headers, None, false, conn, nt, UpdateType::None).await?;
@@ -1598,6 +1681,14 @@ async fn save_attachment(
         err!("Attachment storage limit exceeded with this file");
     }
 
+    // An upload ticket is single-use: a populated attachment is never overwritten. Replacing one
+    // takes a new attachment and a step-up-gated delete of the old one.
+    if let Some(ref attachment) = attachment
+        && attachment_has_content(attachment, &conn).await
+    {
+        err_code!("Attachment was already uploaded", Status::Conflict.code)
+    }
+
     let (storage_path, created_attachment) = if let Some(ref attachment) = attachment {
         // v2 API: in single-tenant mode validate leeway before writing object storage.
         // In multi-tenant mode `begin_v2_attachment_upload` validates leeway and computes storage
@@ -1657,6 +1748,15 @@ async fn save_attachment(
         unreachable!("either created_attachment or attachment is always Some")
     };
     let is_v2 = attachment.is_some();
+    // Hosted uploads of one attachment are serialized by the lease, so a request that raced a
+    // finished upload past the check above sees its object here.
+    if let (Some(pid), Some(att)) = (pending_cleanup_id.as_deref(), &attachment)
+        && attachment_has_content(att, &conn).await
+    {
+        // Not `abandon_upload`: that deletes the object (or, for v2, the row) the first upload owns.
+        crate::tenancy::abandon_upload(&headers.user, pid, att, false, &conn).await;
+        err_code!("Attachment was already uploaded", Status::Conflict.code)
+    }
     if let Err(e) = save_temp_file(&PathType::Attachments, &storage_path, data.data, true).await {
         abandon_upload(&storage_path, pending_cleanup_id.as_deref(), uploaded, is_v2, &headers.user, &conn).await;
         return Err(e);

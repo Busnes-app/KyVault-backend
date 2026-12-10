@@ -8,8 +8,9 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         schema::{
-            attachments, ciphers, ciphers_collections, collections, folders, folders_ciphers, organizations, sends,
-            sso_users, tenant_erased_subjects, tenant_pending_deletions, tenant_recovery_bundles, tenants, users,
+            attachments, cipher_revisions, ciphers, ciphers_collections, collections, folders, folders_ciphers,
+            organizations, sends, sso_users, tenant_erased_subjects, tenant_pending_deletions, tenant_recovery_bundles,
+            tenants, users,
         },
     },
     error::MapResult,
@@ -17,7 +18,8 @@ use crate::{
 };
 
 use super::{
-    Attachment, Cipher, CipherId, Collection, CollectionId, Folder, FolderId, OrganizationId, SsoUser, User, UserId,
+    Attachment, Cipher, CipherId, CipherRevision, Collection, CollectionId, Folder, FolderId, OrganizationId, SsoUser,
+    User, UserId,
 };
 
 pub const TENANT_STATUS_ACTIVE: &str = "active";
@@ -930,6 +932,7 @@ impl Tenant {
 
             let mut delta_bytes = 0i64;
             let mut activating = 0i64;
+            let mut revised: Vec<Cipher> = Vec::new();
             for cipher in ciphers {
                 let existing: Option<Cipher> = ciphers::table
                     .find(&cipher.uuid)
@@ -946,6 +949,13 @@ impl Tenant {
                 }
                 let old_bytes = existing.as_ref().map_or(0, Cipher::storage_bytes);
                 delta_bytes = delta_bytes.saturating_add(cipher.storage_bytes().saturating_sub(old_bytes));
+                // An overwrite keeps the old ciphertext as a revision, which counts as growth.
+                if let Some(old) = existing
+                    && CipherRevision::differs(&old, cipher)
+                    && CipherRevision::due_tx(conn, &old.uuid, now_ts).map_res("Error checking cipher revisions")?
+                {
+                    revised.push(old);
+                }
             }
             if activating > 0 {
                 let max_ciphers = tenant.max_ciphers_quota().unwrap_or(default_max_ciphers);
@@ -971,10 +981,15 @@ impl Tenant {
                 delta_bytes = delta_bytes.saturating_add(growth);
                 att_exists.push(exists);
             }
-            if delta_bytes > 0 {
+            let revision_bytes = revised.iter().fold(0i64, |sum, old| sum.saturating_add(old.storage_bytes()));
+            if delta_bytes.saturating_add(revision_bytes) > 0 {
                 let committed = committed_bytes(conn, tid).map_res("Error checking tenant storage")?;
-                if !tenant.can_grow_storage(committed, delta_bytes, now_ts) {
-                    err_code!("Organization storage quota exceeded or grant expired", 403);
+                if !tenant.can_grow_storage(committed, delta_bytes.saturating_add(revision_bytes), now_ts) {
+                    // A full pool must not block an edit that fits: it goes without a revision.
+                    if delta_bytes > 0 && !tenant.can_grow_storage(committed, delta_bytes, now_ts) {
+                        err_code!("Organization storage quota exceeded or grant expired", 403);
+                    }
+                    revised.clear();
                 }
             }
 
@@ -994,6 +1009,9 @@ impl Tenant {
                     .execute(conn)
                     .map(drop)
                     .map_res("Error saving collection")?;
+            }
+            for old in &revised {
+                CipherRevision::keep_tx(conn, old, tid, now_ts)?;
             }
             for cipher in ciphers {
                 upsert_cipher_tx(conn, cipher)?;
@@ -1403,6 +1421,12 @@ pub fn committed_bytes(conn: &mut DbConnInner, tenant_id: &str) -> QueryResult<i
     let records: i64 =
         ciphers::table.filter(ciphers::tenant_id.eq(tenant_id)).select(sql::<BigInt>(&cipher_sql)).first(conn)?;
 
+    let revision_sql = octet_sum_sql(conn, &["name", "notes", "fields", "data", "password_history", "key"]);
+    let revisions: i64 = cipher_revisions::table
+        .filter(cipher_revisions::tenant_id.eq(tenant_id))
+        .select(sql::<BigInt>(&revision_sql))
+        .first(conn)?;
+
     let bundle_sql = octet_sum_sql(conn, &["wrapped_user_key", "wrapped_private_key"]);
     let bundles: i64 = tenant_recovery_bundles::table
         .filter(tenant_recovery_bundles::tenant_id.eq(tenant_id))
@@ -1426,6 +1450,7 @@ pub fn committed_bytes(conn: &mut DbConnInner, tenant_id: &str) -> QueryResult<i
     Ok(sum_to_i64(att)
         .saturating_add(att_meta.max(0))
         .saturating_add(records.max(0))
+        .saturating_add(revisions.max(0))
         .saturating_add(bundles.max(0))
         .saturating_add(send_bytes))
 }

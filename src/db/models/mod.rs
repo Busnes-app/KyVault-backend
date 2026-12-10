@@ -34,6 +34,7 @@ mod archive;
 mod attachment;
 mod auth_request;
 mod cipher;
+mod cipher_revision;
 mod collection;
 mod device;
 mod emergency_access;
@@ -57,6 +58,9 @@ pub use self::attachment::MAX_METADATA_LEN;
 pub use self::attachment::{Attachment, AttachmentId};
 pub use self::auth_request::{AuthRequest, AuthRequestId};
 pub use self::cipher::{Cipher, CipherId, RepromptType};
+pub use self::cipher_revision::CipherRevision;
+#[cfg(test)]
+pub use self::cipher_revision::{REVISION_MAX_AGE_SECS, REVISION_MIN_GAP_SECS, REVISIONS_KEPT};
 pub use self::collection::{Collection, CollectionCipher, CollectionId, CollectionUser};
 pub use self::device::{Device, DeviceId, DeviceType, DeviceWithAuthRequest, PushId};
 pub use self::emergency_access::{

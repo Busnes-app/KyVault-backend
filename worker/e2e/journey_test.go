@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -717,6 +718,19 @@ func TestLiveHostedJourney(t *testing.T) {
 		if r := uploadAttachment(t, r1, tok, four, stored, 64); r.code != 200 {
 			t.Fatalf("upload: %d %s", r.code, r.body)
 		}
+		// An upload ticket is single-use: a stolen session cannot replace stored content.
+		objKey := attachmentKey(cellA, orgA, four, stored)
+		before, err := s3Do(http.MethodGet, objKey, "", nil)
+		must(t, err)
+		if r := uploadAttachment(t, r2, tok, four, stored, 32); r.code != 409 {
+			t.Fatalf("overwrite of a stored attachment: want 409, got %d %s", r.code, r.body)
+		}
+		after, err := s3Do(http.MethodGet, objKey, "", nil)
+		must(t, err)
+		if len(before.body) != 64 || !bytes.Equal(before.body, after.body) ||
+			e.num(t, "SELECT file_size FROM attachments WHERE id = $1", stored) != 64 {
+			t.Fatalf("a refused overwrite changed the attachment: %d -> %d bytes", len(before.body), len(after.body))
+		}
 		attGone := func() bool { return e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", stored) == 0 }
 		refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+stored, bearer(tok), nil))
 		ch = refusedChallenge(t, call(t, "POST", r1+"/api/ciphers/"+four+"/attachment/"+stored+"/delete", bearer(tok), nil))
@@ -726,6 +740,51 @@ func TestLiveHostedJourney(t *testing.T) {
 		if r := call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+stored, withGrant(ch), nil); r.code != 200 || !attGone() {
 			t.Fatalf("attachment delete with the grant: %d %s", r.code, r.body)
 		}
+		// An overwrite keeps the replaced ciphertext: it can be read and put back, and erasure drops it.
+		put := func(name string) resp {
+			body, _ := json.Marshal(map[string]any{"type": 2, "name": encString(alice.userKey, []byte(name)),
+				"secureNote": map[string]int{"type": 0}, "encryptedFor": alice.uuid})
+			return call(t, "PUT", r1+"/api/ciphers/"+four, bearer(tok), body)
+		}
+		revisions := func(who string, token string) []struct{ ID, Name string } {
+			r := call(t, "GET", r1+"/api/ciphers/"+four+"/revisions", bearer(token), nil)
+			if r.code != 200 {
+				t.Fatalf("%s lists revisions: %d %s", who, r.code, r.body)
+			}
+			var l struct {
+				Data []struct{ ID, Name string } `json:"data"`
+			}
+			r.json(t, &l)
+			return l.Data
+		}
+		for _, name := range []string{"overwritten once", "overwritten twice"} {
+			if r := put(name); r.code != 200 {
+				t.Fatalf("overwrite: %d %s", r.code, r.body)
+			}
+		}
+		revs := revisions("alice", tok)
+		if len(revs) != 1 {
+			t.Fatalf("a burst of edits kept %d revisions, want the one from before it", len(revs))
+		}
+		if name, err := decString(alice.userKey, revs[0].Name); err != nil || string(name) != "attachment holder" {
+			t.Fatalf("revision holds %q, %v", name, err)
+		}
+		carolTok := signedIn(t, e.ssoSignIn(t, r1, carol.claims(), carol.device())).AccessToken
+		if r := call(t, "GET", r1+"/api/ciphers/"+four+"/revisions", bearer(carolTok), nil); r.code == 200 {
+			t.Fatalf("another member read the revisions: %s", r.body)
+		}
+		if r := call(t, "POST", r1+"/api/ciphers/"+four+"/revisions/"+revs[0].ID+"/restore", bearer(carolTok), nil); r.code == 200 {
+			t.Fatal("another member restored a revision")
+		}
+		if r := call(t, "POST", r1+"/api/ciphers/"+four+"/revisions/"+revs[0].ID+"/restore", bearer(tok), nil); r.code != 200 {
+			t.Fatalf("restore: %d %s", r.code, r.body)
+		}
+		if got := items(t, call(t, "GET", r1+"/api/sync", bearer(tok), nil), alice.userKey)[four]; got != "attachment holder" {
+			t.Fatalf("restored item reads %q", got)
+		}
+		if e.num(t, "SELECT count(*) FROM cipher_revisions WHERE cipher_uuid = $1", four) != 1 {
+			t.Fatal("revision count before delete")
+		}
 		// Leave alice's vault as the export below expects it.
 		ch = refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+four, bearer(tok), nil))
 		if e.stepUp(t, r1, tok, ch, good(), true) != "ok" {
@@ -733,6 +792,9 @@ func TestLiveHostedJourney(t *testing.T) {
 		}
 		if r := call(t, "DELETE", r1+"/api/ciphers/"+four, withGrant(ch), nil); r.code != 200 || !gone(four) {
 			t.Fatalf("cleanup delete: %d %s", r.code, r.body)
+		}
+		if e.num(t, "SELECT count(*) FROM cipher_revisions WHERE cipher_uuid = $1", four) != 0 {
+			t.Fatal("deleting the item left its revisions behind")
 		}
 	})
 

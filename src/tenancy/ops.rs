@@ -15,11 +15,11 @@ use crate::{
             lock_subject, lock_tenant, mark_storage_dirty, release_pending_reservations,
         },
         schema::{
-            archives, attachments, auth_requests, ciphers, ciphers_collections, collections, collections_groups,
-            devices, emergency_access, event, favorites, folders, folders_ciphers, groups, groups_users, org_policies,
-            organization_api_key, organizations, sends, sso_users, tenant_erased_subjects, tenant_pending_deletions,
-            tenant_recovery_bundles, tenants, twofactor, twofactor_incomplete, users, users_collections,
-            users_organizations,
+            archives, attachments, auth_requests, cipher_revisions, ciphers, ciphers_collections, collections,
+            collections_groups, devices, emergency_access, event, favorites, folders, folders_ciphers, groups,
+            groups_users, org_policies, organization_api_key, organizations, sends, sso_users, tenant_erased_subjects,
+            tenant_pending_deletions, tenant_recovery_bundles, tenants, twofactor, twofactor_incomplete, users,
+            users_collections, users_organizations,
         },
     },
     error::Error,
@@ -759,6 +759,7 @@ fn erase_personal_data(
     let queued = insert_pending(conn, &rows)?;
 
     diesel::delete(attachments::table.filter(attachments::cipher_uuid.eq_any(personal()))).execute(conn)?;
+    diesel::delete(cipher_revisions::table.filter(cipher_revisions::cipher_uuid.eq_any(personal()))).execute(conn)?;
     diesel::delete(
         folders_ciphers::table.filter(
             folders_ciphers::cipher_uuid.eq_any(personal()).or(folders_ciphers::folder_uuid.eq_any(folders_of())),
@@ -962,6 +963,11 @@ fn purge_tenant_rows(
     // 3. Rows hanging off ciphers, collections, groups and memberships.
     diesel::delete(attachments::table.filter(attachments::tenant_id.eq(tid).or(attachments::cipher_uuid.eq_any(c()))))
         .execute(conn)?;
+    diesel::delete(
+        cipher_revisions::table
+            .filter(cipher_revisions::tenant_id.eq(tid).or(cipher_revisions::cipher_uuid.eq_any(c()))),
+    )
+    .execute(conn)?;
     diesel::delete(
         folders_ciphers::table.filter(
             folders_ciphers::cipher_uuid.eq_any(c()).or(folders_ciphers::folder_uuid
@@ -1700,6 +1706,22 @@ mod tests {
         );
     }
 
+    fn revision(c: &mut DbConnInner, id: &str, cid: &str, tid: &str) {
+        exec(
+            c,
+            &format!(
+                "INSERT INTO cipher_revisions (id, cipher_uuid, tenant_id, atype, name, data) \
+                 VALUES ('{id}', '{cid}', '{tid}', 1, 'n', 'old')"
+            ),
+        );
+    }
+
+    fn revisions_left(c: &mut DbConnInner) -> Vec<String> {
+        let mut ids: Vec<String> = cipher_revisions::table.select(cipher_revisions::id).load(c).unwrap();
+        ids.sort();
+        ids
+    }
+
     fn stamp(c: &mut DbConnInner, uid: &str) -> String {
         users::table.find(uid).select(users::security_stamp).first(c).unwrap()
     }
@@ -2017,6 +2039,8 @@ mod tests {
         cipher(c, "oc", Some("u1"), Some("o1"), "t1");
         attachment(c, "pa", "pc", "t1");
         attachment(c, "oa", "oc", "t1");
+        revision(c, "rp", "pc", "t1");
+        revision(c, "ro", "oc", "t1");
         file_send(c, "s1", "u1", "t1", "file1");
         exec(
             c,
@@ -2060,6 +2084,7 @@ mod tests {
         let oc: Option<String> = ciphers::table.find("oc").select(ciphers::user_uuid).first(c).unwrap();
         assert_eq!(oc, None, "org cipher kept without creator reference");
         assert_eq!(attachments::table.select(attachments::id).load::<String>(c).unwrap(), vec!["oa"]);
+        assert_eq!(revisions_left(c), vec!["ro"], "the erased user's revisions go; the org item's stay");
         assert_eq!(ciphers_collections::table.count().get_result::<i64>(c).unwrap(), 1);
         assert_eq!(users_organizations::table.select(users_organizations::uuid).load::<String>(c).unwrap(), vec!["m2"]);
         assert_eq!(users::table.filter(users::uuid.eq("u2")).count().get_result::<i64>(c).unwrap(), 1);
@@ -2102,6 +2127,7 @@ mod tests {
             cipher(c, &format!("pc-{u}"), Some(u), None, t);
             cipher(c, &format!("oc-{u}"), None, Some(o), t);
             attachment(c, &format!("att-{u}"), &format!("oc-{u}"), t);
+            revision(c, &format!("rev-{u}"), &format!("pc-{u}"), t);
             file_send(c, &format!("s-{u}"), u, t, "file1");
         }
         // Cross-tenant member of ta's org is removed from that org only.
@@ -2138,6 +2164,7 @@ mod tests {
         ] {
             assert_eq!(tbl, n_a);
         }
+        assert_eq!(revisions_left(c), vec!["rev-ub"]);
         assert_eq!(users::table.filter(users::tenant_id.eq("tb")).count().get_result::<i64>(c).unwrap(), 1);
         assert_eq!(ciphers::table.filter(ciphers::tenant_id.eq("tb")).count().get_result::<i64>(c).unwrap(), 2);
         assert_eq!(attachments::table.filter(attachments::tenant_id.eq("tb")).count().get_result::<i64>(c).unwrap(), 1);
@@ -3249,6 +3276,95 @@ mod tests {
         // Over the cipher quota as a whole: nothing lands.
         assert!(save(c, &batch(801, 1), 1000).is_err());
         assert_eq!(ciphers::table.count().get_result::<i64>(c).unwrap(), 200);
+    }
+
+    #[test]
+    fn overwrites_keep_bounded_ciphertext_revisions_that_count_as_storage() {
+        use crate::db::models::{Cipher, CipherRevision, committed_bytes};
+        use crate::db::models::{REVISION_MAX_AGE_SECS, REVISION_MIN_GAP_SECS, REVISIONS_KEPT};
+
+        let c = &mut test_sqlite_conn();
+        let served = cells();
+        active_tenant(c, "t1");
+        user(c, "u1", "t1", "sub1");
+        cipher(c, "c1", Some("u1"), None, "t1");
+        diesel::update(tenants::table.find("t1"))
+            .set((
+                tenants::storage_ceiling_bytes.eq(1_000_000),
+                tenants::storage_grant_expires_at.eq(Some(NOW + 9_999_999)),
+            ))
+            .execute(c)
+            .unwrap();
+        let write = |c: &mut DbConnInner, data: &str, at: i64| {
+            diesel::update(tenants::table.find("t1"))
+                .set(tenants::authority_refreshed_at.eq(Some(at)))
+                .execute(c)
+                .unwrap();
+            let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
+            item.data = data.to_owned();
+            Tenant::save_ciphers_enforcing_grant_inner(c, "t1", &[item], &[], &[], 900, &served, 10, at)
+        };
+        let kept = |c: &mut DbConnInner| -> Vec<String> {
+            cipher_revisions::table
+                .order(cipher_revisions::created_at.desc())
+                .load::<CipherRevision>(c)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.data)
+                .collect()
+        };
+        let day = REVISION_MIN_GAP_SECS;
+
+        // The first overwrite keeps the stored ciphertext exactly as it was; a burst adds none.
+        write(c, "v1", NOW).unwrap();
+        write(c, "v2", NOW + 60).unwrap();
+        write(c, "v3", NOW + 120).unwrap();
+        assert_eq!(kept(c), ["0123456789"]);
+        // Saving the same ciphertext again (a folder move, a favourite) keeps nothing.
+        write(c, "v3", NOW + day * 2).unwrap();
+        assert_eq!(kept(c), ["0123456789"]);
+
+        // The revisions count against the pool.
+        let held = committed_bytes(c, "t1").unwrap();
+        let item: Cipher = ciphers::table.find("c1").first(c).unwrap();
+        assert_eq!(held, item.storage_bytes() + 10 + 1);
+
+        // At most REVISIONS_KEPT stay, newest first, the oldest dropped.
+        for n in 4..=12 {
+            write(c, &format!("v{n}"), NOW + day * (n * 2)).unwrap();
+        }
+        let revs = kept(c);
+        assert_eq!(i64::try_from(revs.len()).unwrap(), REVISIONS_KEPT);
+        assert_eq!(revs[0], "v11");
+        assert!(!revs.contains(&"0123456789".to_owned()));
+
+        // Revisions older than the age bound go on the next kept write.
+        write(c, "late", NOW + day * 24 + REVISION_MAX_AGE_SECS + day).unwrap();
+        assert_eq!(kept(c), ["v12"]);
+    }
+
+    #[test]
+    fn a_full_pool_refuses_the_edit_but_never_for_the_revision_alone() {
+        use crate::db::models::Cipher;
+
+        let c = &mut test_sqlite_conn();
+        let served = cells();
+        active_tenant(c, "t1");
+        user(c, "u1", "t1", "sub1");
+        cipher(c, "c1", Some("u1"), None, "t1");
+        let used = committed_bytes(c, "t1").unwrap();
+        // Room for the edit, none for a copy of the old ciphertext as well.
+        diesel::update(tenants::table.find("t1"))
+            .set((tenants::storage_ceiling_bytes.eq(used + 4), tenants::storage_grant_expires_at.eq(Some(NOW + 300))))
+            .execute(c)
+            .unwrap();
+        let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
+        item.data = "0123456789abcd".to_owned();
+        Tenant::save_ciphers_enforcing_grant_inner(c, "t1", &[item], &[], &[], 900, &served, 10, NOW).unwrap();
+        assert_eq!(cipher_revisions::table.count().get_result::<i64>(c).unwrap(), 0);
+        let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
+        item.data = "x".repeat(100);
+        assert!(Tenant::save_ciphers_enforcing_grant_inner(c, "t1", &[item], &[], &[], 900, &served, 10, NOW).is_err());
     }
 
     #[test]

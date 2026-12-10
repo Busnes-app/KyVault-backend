@@ -45,6 +45,8 @@ POST /api/ciphers/<cipher_id>/attachment
 POST /api/ciphers/<cipher_id>/attachment/<attachment_id>/delete
 DELETE /api/ciphers/<cipher_id>/attachment/<attachment_id>
 POST /api/ciphers/<cipher_id>
+GET /api/ciphers/<cipher_id>/revisions
+POST /api/ciphers/<cipher_id>/revisions/<revision_id>/restore
 POST /api/ciphers/<cipher_id>/partial
 PUT /api/ciphers/<cipher_id>
 PUT /api/ciphers/<cipher_id>/partial

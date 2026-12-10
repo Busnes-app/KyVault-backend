@@ -554,6 +554,9 @@ impl Cipher {
         CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         Attachment::delete_all_by_cipher(&self.uuid, conn).await?;
         Favorite::delete_all_by_cipher(&self.uuid, conn).await?;
+        if CONFIG.is_multi_tenant() {
+            super::CipherRevision::delete_all_by_cipher(&self.uuid, conn).await?;
+        }
 
         // Hosted: flag the usage drop so even a suspended tenant reports it.
         let tid = self.tenant_id.as_deref().filter(|_| CONFIG.is_multi_tenant());

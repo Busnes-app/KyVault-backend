@@ -40,3 +40,22 @@ jobs:
         env:
           GODEBUG: fips140=on
         run: go test -count=1 -v -run PQ ./...
+
+  # Live hosted journey on the real binaries (PostgreSQL, S3, two hosted replicas, the worker):
+  # without KYVAULT_E2E_PG=1 TestLiveHostedJourney and the step-up journey skip. Replicas run
+  # TENANCY_MODE=multi, which refuses PUSH_ENABLED=true, so no production relay is reachable.
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: worker/go.mod
+          cache-dependency-path: worker/go.sum
+      - name: Live end-to-end suite
+        run: worker/e2e/run.sh
