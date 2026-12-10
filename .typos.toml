@@ -4,6 +4,7 @@ extend-exclude = [
     "playwright/",
     "*.js", # Ignore all JavaScript files
     "!admin*.js", # Except our own JavaScript files
+    "src/api/core/testdata/keyringhandoff_vectors.json", # Base64url keys
 ]
 ignore-hidden = false
 

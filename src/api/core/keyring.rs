@@ -227,15 +227,28 @@ pub fn binding_for(
     auth: &OIDCAuthenticatedUser,
     export_only: bool,
 ) -> PendingBinding {
-    // An export-only session expects a handoff only when there is a keyring wrap to open (§5.4).
-    let handoff_expected = !auth.is_staff_admin && (!export_only || has_wrap);
     let redirect_uri = CONFIG.sso_redirect_url().map(|u| u.as_str().to_owned()).unwrap_or_default();
+    binding_with(flow, has_wrap, auth, export_only, &CONFIG.sso_client_id(), &redirect_uri)
+}
+
+/// `binding_for` without CONFIG, so unit tests never initialise it.
+fn binding_with(
+    flow: &KeyringFlow,
+    has_wrap: bool,
+    auth: &OIDCAuthenticatedUser,
+    export_only: bool,
+    client_id: &str,
+    redirect_uri: &str,
+) -> PendingBinding {
+    // An export-only session expects a handoff only when there is a keyring wrap to open (§5.4).
+    // `delivered` never matters here: KyIdentity always sends false for export-only handoffs.
+    let handoff_expected = !auth.is_staff_admin && (!export_only || has_wrap);
     let binding = json!({
         "handoff_expected": handoff_expected,
         "issuer": auth.issuer,
         "org_id": auth.org_id,
         "user_id": auth.subject,
-        "client_id": CONFIG.sso_client_id(),
+        "client_id": client_id,
         "redirect_uri": redirect_uri,
         "code": flow.code,
         "nonce": flow.nonce,
@@ -960,7 +973,7 @@ mod tests {
 /// Spec tests run on SQLite and, where CI provides it, PostgreSQL (`TestDb`).
 #[cfg(all(test, any(sqlite, postgresql)))]
 pub(crate) mod db_tests {
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, LazyLock};
 
     use super::*;
     use crate::{
@@ -1086,11 +1099,11 @@ pub(crate) mod db_tests {
             assert_eq!(claim_binding_tx(c, &d1, &uid, false, now + TimeDelta::seconds(61)).unwrap(), None, "expired");
             assert_eq!(sso_keyring_bindings::table.find(&d1).count().get_result::<i64>(c).unwrap(), 0);
 
-            let flow = || KeyringFlow {
+            let flow = |delivered| KeyringFlow {
                 keyring_pk: "pk".into(),
                 nonce: "n".into(),
                 code: "c".into(),
-                delivered: true,
+                delivered,
             };
             let auth = OIDCAuthenticatedUser {
                 org_id: Some(tid.clone()),
@@ -1099,14 +1112,25 @@ pub(crate) mod db_tests {
                 )
                 .unwrap()
             };
+            let pending = |delivered, has_wrap, export_only| {
+                binding_with(&flow(delivered), has_wrap, &auth, export_only, "web", "https://v.test/sso-connector.html")
+            };
             let expected = |has_wrap, export_only| -> bool {
-                let b: Value =
-                    serde_json::from_str(&binding_for(&flow(), has_wrap, &auth, export_only).binding).unwrap();
+                let b: Value = serde_json::from_str(&pending(true, has_wrap, export_only).binding).unwrap();
                 b["handoff_expected"].as_bool().unwrap()
             };
             assert!(expected(false, false) && expected(true, false));
             assert!(expected(true, true), "export-only with a keyring wrap expects the handoff");
             assert!(!expected(false, true), "export-only without a wrap opens its export with the password");
+
+            // KyIdentity sends delivered=false on every export-only handoff: the binding still says
+            // a handoff is expected, is still handed out once, and grants no allowance.
+            let p = pending(false, true, true);
+            assert!(!p.delivered);
+            assert_eq!(serde_json::from_str::<Value>(&p.binding).unwrap()["handoff_expected"], true);
+            record_binding_tx(c, &d1, &uid, &p.binding, p.delivered, now).unwrap();
+            assert_eq!(claim_binding_tx(c, &d1, &uid, true, now).unwrap(), Some((p.binding.clone(), false, false)));
+            assert!(LazyLock::get(&CONFIG).is_none(), "unit tests must not initialise CONFIG");
         }
     }
 
