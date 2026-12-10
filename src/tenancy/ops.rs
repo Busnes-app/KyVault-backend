@@ -4005,11 +4005,57 @@ mod tombstone_tests {
     use super::*;
     use crate::{
         api::core::keyring::db_tests::{CELL, tenant, user},
+        auth::{AuthMethod, RefreshJwtClaims, encode_jwt, init_test_keys},
         crypto::sha256_hex,
-        db::{TestDb, schema::device_revocations},
+        db::{TestDb, models::Device, schema::device_revocations},
     };
+    use serde_json::{Value, json};
 
     const ISS: &str = "https://id.example.test";
+    const VAULT_ISS: &str = "https://vault.example.test|login";
+
+    fn claims(device: &str, uid: &str, tid: &str) -> RefreshJwtClaims {
+        let now = chrono::Utc::now().timestamp();
+        RefreshJwtClaims {
+            nbf: now,
+            exp: now + 3600,
+            iss: VAULT_ISS.to_owned(),
+            sub: AuthMethod::Sso,
+            device_token: format!("rt-{device}-{uid}"),
+            token: None,
+            tid: Some(tid.to_owned()),
+            export_only: None,
+        }
+    }
+
+    /// A refresh JWT Vault signed for the device (test keys, no CONFIG).
+    fn signed(device: &str, uid: &str, tid: &str) -> String {
+        init_test_keys();
+        encode_jwt(&claims(device, uid, tid))
+    }
+
+    /// The refresh grant's own path up to the device, then the token endpoint's error body.
+    fn grant(c: &mut DbConnInner, token: &str, hosted: bool) -> Result<(), Value> {
+        let now = chrono::Utc::now();
+        let cells = vec![CELL.to_owned()];
+        Device::refresh_tx(
+            c,
+            token,
+            VAULT_ISS,
+            [127, 0, 0, 1].into(),
+            now.naive_utc(),
+            hosted,
+            &cells,
+            now.timestamp(),
+            600,
+        )
+        .map(drop)
+        .map_err(|e| Device::refresh_error_body(&e))
+    }
+
+    fn revoked() -> Result<(), Value> {
+        Err(json!({"error": "invalid_grant", "ky_error": "device_revoked"}))
+    }
 
     fn link(c: &mut DbConnInner, uid: &str, tid: &str) -> String {
         let subject = format!("sub-{uid}");
@@ -4058,6 +4104,7 @@ mod tombstone_tests {
             erase_user(c, &req, &cells, now).unwrap();
             for d in &erased_devices {
                 assert_eq!(tombstone(c, d, &erased), Some(None), "erasure keeps no user link");
+                assert_eq!(grant(c, &signed(d, &erased, &tid), true), revoked(), "erased device: V5");
             }
             assert_eq!(devices_of(c, &erased), 0);
 
@@ -4073,6 +4120,7 @@ mod tombstone_tests {
             for (uid, devs) in &purged {
                 for d in devs {
                     assert_eq!(tombstone(c, d, uid), Some(None), "purge keeps no user link");
+                    assert_eq!(grant(c, &signed(d, uid, &purged_tid), true), revoked(), "purged device: V5");
                 }
                 assert_eq!(devices_of(c, uid), 0);
             }
@@ -4090,6 +4138,47 @@ mod tombstone_tests {
             c.transaction(|c| delete_devices_with_tombstones(c, &[uid.clone()], Tombstones::KeepUser, naive(now)))
                 .unwrap();
             assert_eq!(tombstone(c, &devs[1], &uid), Some(Some(uid.clone())));
+        }
+    }
+
+    /// §7.6 V5: only a verified refresh JWT for a removed device answers `device_revoked`.
+    #[test]
+    fn refresh_answers_device_revoked_only_for_a_verified_removed_device() {
+        for db in TestDb::all() {
+            let c = &mut db.open();
+            let tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let devs = [get_uuid(), get_uuid()];
+            let uid = user(c, &tid, &[&devs[0], &devs[1]]);
+            let plain = Err(json!({"error": "invalid_grant"}));
+            assert_eq!(grant(c, &signed("never-existed", &uid, &tid), true), plain, "unknown token");
+
+            // `delete_all_by_user` in hosted mode (log out of every session, admin deauthorise).
+            c.transaction(|c| {
+                delete_devices_with_tombstones(c, &[uid.clone()], Tombstones::KeepUser, chrono::Utc::now().naive_utc())
+            })
+            .unwrap();
+            let token = signed(&devs[0], &uid, &tid);
+            assert_eq!(grant(c, &token, true), revoked());
+            assert_eq!(grant(c, &token, false), plain, "single-tenant answers as before");
+
+            // Signature first: a forged or unsigned token for a removed device learns nothing.
+            let other = openssl::rsa::Rsa::generate(2048).unwrap().private_key_to_pem().unwrap();
+            let forged = jsonwebtoken::encode(
+                &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+                &claims(&devs[1], &uid, &tid),
+                &jsonwebtoken::EncodingKey::from_rsa_pem(&other).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(grant(c, &forged, true), plain, "forged");
+            let payload = forged.split('.').nth(1).unwrap();
+            assert_eq!(grant(c, &format!("eyJhbGciOiJub25lIn0.{payload}."), true), plain, "unsigned");
+
+            // An expired tombstone answers as an unknown token.
+            diesel::update(device_revocations::table.find(sha256_hex(format!("rt-{}-{uid}", devs[0]).as_bytes())))
+                .set(device_revocations::expires_at.eq(chrono::Utc::now().naive_utc()))
+                .execute(c)
+                .unwrap();
+            assert_eq!(grant(c, &token, true), plain, "expired tombstone");
         }
     }
 

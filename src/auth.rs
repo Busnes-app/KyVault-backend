@@ -129,6 +129,18 @@ pub fn prelogin_kdf_index(email: &str, len: usize) -> usize {
     usize::from(u16::from_be_bytes([tag[0], tag[1]])) % len
 }
 
+/// Test-only signing keys, set once per test binary without CONFIG.
+#[cfg(test)]
+pub fn init_test_keys() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let key = Rsa::generate(2048).unwrap();
+        let (private, public) = (key.private_key_to_pem().unwrap(), key.public_key_to_pem().unwrap());
+        assert!(PRIVATE_RSA_KEY.set(EncodingKey::from_rsa_pem(&private).unwrap()).is_ok());
+        assert!(PUBLIC_RSA_KEY.set(DecodingKey::from_rsa_pem(&public).unwrap()).is_ok());
+    });
+}
+
 pub fn encode_jwt<T: Serialize>(claims: &T) -> String {
     match jsonwebtoken::encode(&JWT_HEADER, claims, PRIVATE_RSA_KEY.wait()) {
         Ok(token) => token,
@@ -153,10 +165,6 @@ pub fn decode_jwt<T: DeserializeOwned>(token: &str, issuer: String) -> Result<T,
             _ => err!(format!("Error decoding JWT: {:?}", err)),
         },
     }
-}
-
-pub fn decode_refresh(token: &str) -> Result<RefreshJwtClaims, Error> {
-    decode_jwt(token, JWT_LOGIN_ISSUER.to_string())
 }
 
 pub fn decode_login(token: &str) -> Result<LoginJwtClaims, Error> {
@@ -1528,20 +1536,7 @@ pub async fn refresh_tokens(
     client_id: Option<String>,
     conn: &DbConn,
 ) -> ApiResult<AuthTokens> {
-    let refresh_claims = match decode_refresh(refresh_token) {
-        Err(err) => {
-            error!("Failed to decode refresh_token from {}: {err:?}", ip.ip);
-            err_silent!("Invalid refresh token")
-        }
-        Ok(claims) => claims,
-    };
-
-    if CONFIG.is_multi_tenant() && refresh_claims.export_only.unwrap_or(false) {
-        err_code!("Export-only sessions cannot refresh ordinary vault tokens", 403);
-    }
-
-    let (device, user) =
-        Device::load_and_touch_for_refresh(&refresh_claims.device_token, refresh_claims.tid.as_deref(), conn).await?;
+    let (refresh_claims, device, user) = Device::refresh(refresh_token, ip.ip, conn).await?;
 
     let auth_tokens = match refresh_claims.sub {
         AuthMethod::Sso if CONFIG.sso_enabled() && CONFIG.sso_auth_only_not_session() => {

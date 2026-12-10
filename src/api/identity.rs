@@ -168,7 +168,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
     match auth::refresh_tokens(ip, &refresh_token, data.client_id, conn).await {
         Err(err) => {
             err_json!(
-                json!({"error": "invalid_grant"}),
+                Device::refresh_error_body(&err),
                 format!("Unable to refresh login credentials: {}", err.message())
             )
         }

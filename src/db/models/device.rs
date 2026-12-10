@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use chrono::{NaiveDateTime, Utc};
 use data_encoding::BASE64URL;
 use derive_more::{Display, From};
@@ -6,6 +8,7 @@ use serde_json::Value;
 
 use crate::{
     api::{ApiResult, EmptyResult},
+    auth::RefreshJwtClaims,
     crypto,
     db::{
         DbConn, DbConnInner,
@@ -200,6 +203,10 @@ impl Device {
                 .optional()
                 .map_res("Error loading device")?
             else {
+                // §7.6 V5 (hosted): a removed device's token was tombstoned in the same commit.
+                if multi_tenant && is_tombstoned(conn, device_token, now).map_res("Error loading device")? {
+                    err!(DEVICE_REVOKED);
+                }
                 err!("Invalid refresh token");
             };
 
@@ -248,23 +255,66 @@ impl Device {
         })
     }
 
-    pub async fn load_and_touch_for_refresh(
-        device_token: &str,
-        expected_tid: Option<&str>,
-        conn: &DbConn,
-    ) -> ApiResult<(Self, User)> {
-        let token = device_token.to_owned();
-        let expected_tid = expected_tid.map(ToOwned::to_owned);
+    /// The refresh grant up to the device: V2 (signature and issuer) comes first, so only a token
+    /// Vault signed can reach the V5 tombstone answer; it is never an oracle for a forged one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_tx(
+        conn: &mut DbConnInner,
+        refresh_token: &str,
+        issuer: &str,
+        ip: IpAddr,
+        now: NaiveDateTime,
+        multi_tenant: bool,
+        served_cells: &[String],
+        now_ts: i64,
+        max_authority_age_secs: i64,
+    ) -> ApiResult<(RefreshJwtClaims, Self, User)> {
+        let claims: RefreshJwtClaims = match crate::auth::decode_jwt(refresh_token, issuer.to_owned()) {
+            Err(err) => {
+                error!("Failed to decode refresh_token from {ip}: {err:?}");
+                err_silent!("Invalid refresh token")
+            }
+            Ok(claims) => claims,
+        };
+        if multi_tenant && claims.export_only.unwrap_or(false) {
+            err_code!("Export-only sessions cannot refresh ordinary vault tokens", 403);
+        }
+        let (device, user) = Self::load_and_touch_for_refresh_tx(
+            conn,
+            &claims.device_token,
+            claims.tid.as_deref(),
+            now,
+            multi_tenant,
+            served_cells,
+            now_ts,
+            max_authority_age_secs,
+        )?;
+        Ok((claims, device, user))
+    }
+
+    /// Every refresh failure is `invalid_grant`; a tombstoned device adds `ky_error` (§7.6 V5).
+    pub fn refresh_error_body(err: &crate::error::Error) -> Value {
+        if err.message() == DEVICE_REVOKED {
+            serde_json::json!({"error": "invalid_grant", "ky_error": "device_revoked"})
+        } else {
+            serde_json::json!({"error": "invalid_grant"})
+        }
+    }
+
+    pub async fn refresh(refresh_token: &str, ip: IpAddr, conn: &DbConn) -> ApiResult<(RefreshJwtClaims, Self, User)> {
+        let token = refresh_token.to_owned();
+        let issuer = crate::auth::JWT_LOGIN_ISSUER.to_string();
         let now = Utc::now().naive_utc();
         let now_ts = Utc::now().timestamp();
         let multi_tenant = crate::CONFIG.is_multi_tenant();
         let served_cells = crate::CONFIG.served_cells();
         let max_authority_age_secs = crate::CONFIG.tenancy_authority_max_age_secs();
         conn.run(move |conn| {
-            Self::load_and_touch_for_refresh_tx(
+            Self::refresh_tx(
                 conn,
                 &token,
-                expected_tid.as_deref(),
+                &issuer,
+                ip,
                 now,
                 multi_tenant,
                 &served_cells,
@@ -630,6 +680,17 @@ pub struct PushId(pub String);
 
 /// Hosted tombstones live this long (Android spec: 100 days).
 const REVOCATION_DAYS: i64 = 100;
+/// The refresh error the token endpoint answers with `ky_error: "device_revoked"` (§7.6 V5).
+pub const DEVICE_REVOKED: &str = "This device was removed from the account";
+
+fn is_tombstoned(conn: &mut DbConnInner, device_token: &str, now: NaiveDateTime) -> QueryResult<bool> {
+    diesel::select(diesel::dsl::exists(
+        device_revocations::table
+            .find(crypto::sha256_hex(device_token.as_bytes()))
+            .filter(device_revocations::expires_at.gt(now)),
+    ))
+    .get_result(conn)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tombstones {
