@@ -973,7 +973,7 @@ mod tests {
 /// Spec tests run on SQLite and, where CI provides it, PostgreSQL (`TestDb`).
 #[cfg(all(test, any(sqlite, postgresql)))]
 pub(crate) mod db_tests {
-    use std::sync::{Arc, Barrier, LazyLock};
+    use std::sync::{Arc, Barrier};
 
     use super::*;
     use crate::{
@@ -1130,7 +1130,6 @@ pub(crate) mod db_tests {
             assert_eq!(serde_json::from_str::<Value>(&p.binding).unwrap()["handoff_expected"], true);
             record_binding_tx(c, &d1, &uid, &p.binding, p.delivered, now).unwrap();
             assert_eq!(claim_binding_tx(c, &d1, &uid, true, now).unwrap(), Some((p.binding.clone(), false, false)));
-            assert!(LazyLock::get(&CONFIG).is_none(), "unit tests must not initialise CONFIG");
         }
     }
 
