@@ -1517,7 +1517,7 @@ pub(crate) mod db_tests {
             };
             let c = &mut db.open();
             for rival in [Call::Initialize(2), Call::SetPassword, Call::Keys] {
-                for _ in 0..ROUNDS {
+                for round in 0..ROUNDS {
                     let tid = tenant(c, TENANT_STATUS_ACTIVE);
                     let (d1, d2) = (get_uuid(), get_uuid());
                     let uid = user(c, &tid, &[&d1, &d2]);
@@ -1527,7 +1527,13 @@ pub(crate) mod db_tests {
                         grant(c, &d2, &uid, now);
                     }
                     let (a1, a2) = (bearer(c, &d1, &uid), bearer(c, &d2, &uid));
-                    let (r1, r2) = tokio::join!(call(&client, a1, Call::Initialize(1)), call(&client, a2, rival));
+                    // Alternate which request is polled, and so reaches the database, first.
+                    let (r1, r2) = if round % 2 == 0 {
+                        tokio::join!(call(&client, a1, Call::Initialize(1)), call(&client, a2, rival))
+                    } else {
+                        let (r2, r1) = tokio::join!(call(&client, a2, rival), call(&client, a1, Call::Initialize(1)));
+                        (r1, r2)
+                    };
                     let row = key_row(c, &uid);
                     let winner = match (r1.0, r2.0) {
                         (Status::Ok, Status::Conflict) => 1,
