@@ -25,7 +25,7 @@ use macros::UuidFromParam;
 
 use super::{
     Archive, Attachment, CollectionCipher, CollectionId, Favorite, FolderCipher, FolderId, Group, Membership,
-    MembershipStatus, MembershipType, OrganizationId, User, UserId,
+    MembershipStatus, MembershipType, OrganizationId, RevisionMode, User, UserId,
 };
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
@@ -486,7 +486,7 @@ impl Cipher {
                 collections,
                 folder_links,
                 collection_links,
-                force_revision: false,
+                revisions: RevisionMode::default(),
             },
             conn,
         )
@@ -513,19 +513,36 @@ impl Cipher {
         collections: &[CollectionId],
         conn: &DbConn,
     ) -> EmptyResult {
-        self.save_inner(attachments, collections, false, conn).await
+        self.save_inner(attachments, collections, RevisionMode::WhenDue, conn).await
     }
 
     /// Hosted restore of a revision: the ciphertext it replaces is kept even inside the spacing window.
     pub async fn save_forcing_revision(&mut self, conn: &DbConn) -> EmptyResult {
-        self.save_inner(&[], &[], true, conn).await
+        self.save_inner(&[], &[], RevisionMode::Always, conn).await
+    }
+
+    /// Hosted share into an organization: older copies are under the user's key, which no longer
+    /// opens the shared item, so they are dropped with the write.
+    pub async fn save_shared(
+        &mut self,
+        attachments: &[Attachment],
+        collections: &[CollectionId],
+        conn: &DbConn,
+    ) -> EmptyResult {
+        self.save_inner(attachments, collections, RevisionMode::DropAll, conn).await
+    }
+
+    /// Hosted key rotation: the new ciphertext replaces the old, and revisions under the old key go
+    /// with it, in the same transaction and without needing room for a copy.
+    pub async fn save_rotated(&mut self, attachments: &[Attachment], conn: &DbConn) -> EmptyResult {
+        self.save_inner(attachments, &[], RevisionMode::DropAll, conn).await
     }
 
     async fn save_inner(
         &mut self,
         attachments: &[Attachment],
         collections: &[CollectionId],
-        force_revision: bool,
+        revisions: RevisionMode,
         conn: &DbConn,
     ) -> EmptyResult {
         self.updated_at = Utc::now().naive_utc();
@@ -540,7 +557,7 @@ impl Cipher {
                 std::slice::from_ref(self),
                 attachments,
                 &links,
-                force_revision,
+                revisions,
                 conn,
             )
             .await?;

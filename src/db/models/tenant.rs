@@ -18,8 +18,8 @@ use crate::{
 };
 
 use super::{
-    Attachment, Cipher, CipherId, CipherRevision, Collection, CollectionId, Folder, FolderId, OrganizationId, SsoUser,
-    User, UserId,
+    Attachment, Cipher, CipherId, CipherRevision, Collection, CollectionId, Folder, FolderId, OrganizationId,
+    RevisionMode, SsoUser, User, UserId,
 };
 
 pub const TENANT_STATUS_ACTIVE: &str = "active";
@@ -952,7 +952,8 @@ impl Tenant {
                 // An overwrite keeps the old ciphertext as a revision, which counts as growth.
                 if let Some(old) = existing
                     && CipherRevision::differs(&old, cipher)
-                    && (extras.force_revision
+                    && extras.revisions != RevisionMode::DropAll
+                    && (extras.revisions == RevisionMode::Always
                         || CipherRevision::due_tx(conn, &old.uuid, now_ts)
                             .map_res("Error checking cipher revisions")?)
                 {
@@ -1019,6 +1020,13 @@ impl Tenant {
             for old in &revised {
                 CipherRevision::keep_tx(conn, old, tid, now_ts)?;
             }
+            if extras.revisions == RevisionMode::DropAll {
+                let ids: Vec<&CipherId> = ciphers.iter().map(|c| &c.uuid).collect();
+                diesel::delete(cipher_revisions::table.filter(cipher_revisions::cipher_uuid.eq_any(ids)))
+                    .execute(conn)
+                    .map(drop)
+                    .map_res("Error dropping cipher revisions")?;
+            }
             for cipher in ciphers {
                 upsert_cipher_tx(conn, cipher)?;
             }
@@ -1038,7 +1046,7 @@ impl Tenant {
         ciphers: &[Cipher],
         attachments: &[Attachment],
         links: &[(CipherId, CollectionId)],
-        force_revision: bool,
+        revisions: RevisionMode,
         conn: &DbConn,
     ) -> EmptyResult {
         Self::save_hosted_import(
@@ -1047,7 +1055,7 @@ impl Tenant {
             attachments,
             HostedBatchExtras {
                 collection_links: links,
-                force_revision,
+                revisions,
                 ..Default::default()
             },
             conn,
@@ -1095,8 +1103,7 @@ pub struct HostedBatchExtras<'a> {
     pub collections: &'a [Collection],
     pub folder_links: &'a [(CipherId, FolderId)],
     pub collection_links: &'a [(CipherId, CollectionId)],
-    /// Keep the replaced ciphertext even inside the spacing window (a step-up-gated restore).
-    pub force_revision: bool,
+    pub revisions: RevisionMode,
 }
 
 pub fn upsert_cipher_tx(conn: &mut DbConnInner, cipher: &Cipher) -> EmptyResult {

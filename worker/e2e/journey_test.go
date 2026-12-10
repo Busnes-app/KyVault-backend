@@ -624,6 +624,11 @@ func TestLiveHostedJourney(t *testing.T) {
 			}
 		}
 		refusedChallenge(t, call(t, "POST", r1+"/api/ciphers/purge", bearer(tok), []byte(`{"masterPasswordHash":"x"}`)))
+		// An organization's vault takes the same step-up, not the master password.
+		refusedChallenge(t, call(t, "POST", r1+"/api/ciphers/purge?organizationId=0a000000-0000-4000-8000-0000000000a9", bearer(tok), []byte(`{"masterPasswordHash":"x"}`)))
+		if e.num(t, "SELECT count(*) FROM ciphers WHERE uuid = $1", orgItem) != 1 {
+			t.Fatal("a refused organization purge deleted the organization's items")
+		}
 		if r := call(t, "DELETE", r1+"/api/ciphers/"+one, withGrant("made-up"), nil); r.code == 200 || gone(one) {
 			t.Fatalf("made-up grant: %d %s", r.code, r.body)
 		}

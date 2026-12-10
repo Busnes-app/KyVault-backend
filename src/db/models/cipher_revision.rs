@@ -11,13 +11,26 @@ use crate::{
     error::MapResult,
 };
 
-/// Revisions kept per cipher, newest first.
+/// Revisions kept per cipher, newest first. Ids start with the creation time in microseconds, so
+/// they order revisions even within one second.
 pub const REVISIONS_KEPT: i64 = 5;
 /// Revisions older than this are dropped on the cipher's next write.
 pub const REVISION_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
 /// A write within this window of the newest revision adds none, so the copy from before a burst
 /// of edits survives it. Without this, five quick overwrites would push every good copy out.
 pub const REVISION_MIN_GAP_SECS: i64 = 24 * 3600;
+
+/// What a hosted save does with the ciphertext it replaces.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum RevisionMode {
+    /// Keep it, at most once per spacing window.
+    #[default]
+    WhenDue,
+    /// Keep it whatever the window (a step-up-gated restore).
+    Always,
+    /// Keep nothing and drop the item's revisions, which no longer open (key rotation).
+    DropAll,
+}
 
 #[derive(Identifiable, Queryable, Insertable)]
 #[diesel(table_name = cipher_revisions)]
@@ -72,7 +85,7 @@ impl CipherRevision {
         let cutoff = ts(now_ts - REVISION_MAX_AGE_SECS);
         let existing: Vec<Self> = cipher_revisions::table
             .filter(cipher_revisions::cipher_uuid.eq(cipher_uuid))
-            .order((cipher_revisions::created_at.desc(), cipher_revisions::id.desc()))
+            .order(cipher_revisions::id.desc())
             .load(conn)?;
         // The new revision takes one of the kept places.
         let room = usize::try_from(REVISIONS_KEPT - 1).unwrap_or(0);
@@ -94,7 +107,7 @@ impl CipherRevision {
     /// Stores `old` as a revision of itself, then drops revisions past the age or count bound.
     pub fn keep_tx(conn: &mut DbConnInner, old: &Cipher, tid: &str, now_ts: i64) -> EmptyResult {
         let row = Self {
-            id: crate::util::get_uuid(),
+            id: format!("{:016x}-{}", Utc::now().timestamp_micros(), crate::util::get_uuid()),
             cipher_uuid: old.uuid.clone(),
             tenant_id: tid.to_owned(),
             created_at: ts(now_ts),
@@ -117,7 +130,7 @@ impl CipherRevision {
             .map(drop)
             .map_res("Error pruning cipher revisions")?;
         let kept: Vec<String> = mine()
-            .order((cipher_revisions::created_at.desc(), cipher_revisions::id.desc()))
+            .order(cipher_revisions::id.desc())
             .select(cipher_revisions::id)
             .load(conn)
             .map_res("Error pruning cipher revisions")?;
@@ -134,10 +147,19 @@ impl CipherRevision {
         db_run! { conn: {
             cipher_revisions::table
                 .filter(cipher_revisions::cipher_uuid.eq(cipher_uuid))
-                .order((cipher_revisions::created_at.desc(), cipher_revisions::id.desc()))
+                .order(cipher_revisions::id.desc())
                 .load::<Self>(conn)
                 .expect("Error loading cipher revisions")
         }}
+    }
+
+    #[cfg(test)]
+    pub fn find_by_cipher_tx(conn: &mut DbConnInner, cipher_uuid: &str) -> Vec<Self> {
+        cipher_revisions::table
+            .filter(cipher_revisions::cipher_uuid.eq(cipher_uuid))
+            .order(cipher_revisions::id.desc())
+            .load(conn)
+            .unwrap()
     }
 
     pub async fn find(id: &str, cipher_uuid: &CipherId, conn: &DbConn) -> Option<Self> {

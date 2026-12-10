@@ -3404,8 +3404,66 @@ mod tests {
     }
 
     #[test]
+    fn a_rotation_write_drops_revisions_without_needing_room_for_one() {
+        use crate::db::models::{Cipher, HostedBatchExtras, RevisionMode};
+
+        let c = &mut test_sqlite_conn();
+        let served = cells();
+        active_tenant(c, "t1");
+        user(c, "u1", "t1", "sub1");
+        cipher(c, "c1", Some("u1"), None, "t1");
+        revision(c, "r1", "c1", "t1");
+        // Old enough that a plain overwrite would keep a new revision.
+        exec(c, "UPDATE cipher_revisions SET created_at = '2025-01-01 00:00:00'");
+        let used = committed_bytes(c, "t1").unwrap();
+        // Room for the re-encrypted item and nothing more.
+        diesel::update(tenants::table.find("t1"))
+            .set((tenants::storage_ceiling_bytes.eq(used + 4), tenants::storage_grant_expires_at.eq(Some(NOW + 300))))
+            .execute(c)
+            .unwrap();
+        let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
+        item.data = "0123456789abcd".to_owned();
+        let extras = HostedBatchExtras {
+            revisions: RevisionMode::DropAll,
+            ..Default::default()
+        };
+        Tenant::save_hosted_import_inner(c, "t1", &[item], &[], extras, 900, &served, 10, NOW).unwrap();
+        assert!(revisions_left(c).is_empty());
+        let stored: String = ciphers::table.find("c1").select(ciphers::data).first(c).unwrap();
+        assert_eq!(stored, "0123456789abcd");
+    }
+
+    #[test]
+    fn revisions_made_within_one_second_keep_their_order() {
+        use crate::db::models::{Cipher, HostedBatchExtras, REVISIONS_KEPT, RevisionMode};
+
+        let c = &mut test_sqlite_conn();
+        let served = cells();
+        active_tenant(c, "t1");
+        user(c, "u1", "t1", "sub1");
+        cipher(c, "c1", Some("u1"), None, "t1");
+        diesel::update(tenants::table.find("t1"))
+            .set((tenants::storage_ceiling_bytes.eq(1_000_000), tenants::storage_grant_expires_at.eq(Some(NOW + 300))))
+            .execute(c)
+            .unwrap();
+        let always = HostedBatchExtras {
+            revisions: RevisionMode::Always,
+            ..Default::default()
+        };
+        // More forced writes in one second than places: the newest must survive, oldest out.
+        for n in 0..=REVISIONS_KEPT + 2 {
+            let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
+            item.data = format!("v{n:02}");
+            Tenant::save_hosted_import_inner(c, "t1", &[item], &[], always, 900, &served, 10, NOW).unwrap();
+        }
+        let held: Vec<String> =
+            crate::db::models::CipherRevision::find_by_cipher_tx(c, "c1").into_iter().map(|r| r.data).collect();
+        assert_eq!(held, ["v06", "v05", "v04", "v03", "v02"]);
+    }
+
+    #[test]
     fn a_restore_keeps_what_it_replaces_inside_the_spacing_window() {
-        use crate::db::models::{Cipher, HostedBatchExtras};
+        use crate::db::models::{Cipher, HostedBatchExtras, RevisionMode};
 
         let c = &mut test_sqlite_conn();
         let served = cells();
@@ -3419,8 +3477,13 @@ mod tests {
         let write = |c: &mut DbConnInner, data: &str, force: bool| {
             let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
             item.data = data.to_owned();
+            let revisions = if force {
+                RevisionMode::Always
+            } else {
+                RevisionMode::WhenDue
+            };
             let extras = HostedBatchExtras {
-                force_revision: force,
+                revisions,
                 ..Default::default()
             };
             Tenant::save_hosted_import_inner(c, "t1", &[item], &[], extras, 900, &served, 10, NOW)

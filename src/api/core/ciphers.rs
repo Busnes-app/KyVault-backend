@@ -455,6 +455,20 @@ pub async fn update_cipher_from_data(
     finish_cipher_save(cipher, follow_up, headers, shared_to_collections, false, conn, nt, ut).await
 }
 
+/// `update_cipher_from_data` for a key rotation: see `Cipher::save_rotated`.
+pub async fn update_cipher_rotated(
+    cipher: &mut Cipher,
+    data: CipherData,
+    headers: &Headers,
+    conn: &DbConn,
+    nt: &Notify<'_>,
+) -> EmptyResult {
+    let ut = UpdateType::None;
+    let follow_up = apply_cipher_data(cipher, data, headers, None, &[], conn, ut).await?;
+    cipher.save_rotated(&follow_up.rotated, conn).await?;
+    finish_cipher_save(cipher, follow_up, headers, None, false, conn, nt, ut).await
+}
+
 /// What is left to do for a cipher once `apply_cipher_data` has filled it and its row is saved.
 struct CipherFollowUp {
     rotated: Vec<Attachment>,
@@ -1465,11 +1479,7 @@ async fn share_cipher(
     let follow_up =
         apply_cipher_data(&mut cipher, data.cipher, headers, Some(&shared_to_collections), &[], conn, UpdateType::None)
             .await?;
-    cipher.save_linked(&follow_up.rotated, &shared_to_collections, conn).await?;
-    if CONFIG.is_multi_tenant() {
-        // Older copies are under the user's key, which no longer opens the shared item.
-        CipherRevision::delete_all_by_cipher(&cipher.uuid, conn).await?;
-    }
+    cipher.save_shared(&follow_up.rotated, &shared_to_collections, conn).await?;
     let transfer_cipher = follow_up.transfer_cipher;
     // UpdateType::None: the notification below goes out once, with the collections linked.
     finish_cipher_save(&cipher, follow_up, headers, None, false, conn, nt, UpdateType::None).await?;
@@ -2250,6 +2260,7 @@ async fn purge_org_vault(
     _org_id_guard: OrgIdGuard,
     organization: OrganizationIdData,
     data: Json<PasswordOrOtpData>,
+    grant: StepUpGrant,
     headers: OwnerHeaders,
     conn: DbConn,
     nt: Notify<'_>,
@@ -2261,7 +2272,20 @@ async fn purge_org_vault(
     let data: PasswordOrOtpData = data.into_inner();
     let user = headers.user;
 
-    data.validate(&user, true, &conn).await?;
+    // Hosted takes a KyIdentity factor step-up for this organization instead of the master
+    // password or emailed code.
+    if CONFIG.is_multi_tenant() {
+        step_up::require(
+            format!("vault.purge-org:{}", organization.org_id),
+            &grant,
+            &user.uuid,
+            &headers.device.uuid,
+            &conn,
+        )
+        .await?;
+    } else {
+        data.validate(&user, true, &conn).await?;
+    }
 
     match Membership::find_confirmed_by_user_and_org(&user.uuid, &organization.org_id, &conn).await {
         Some(member) if member.atype == MembershipType::Owner => {

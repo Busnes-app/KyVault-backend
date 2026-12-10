@@ -58,7 +58,7 @@ pub use self::attachment::MAX_METADATA_LEN;
 pub use self::attachment::{Attachment, AttachmentId};
 pub use self::auth_request::{AuthRequest, AuthRequestId};
 pub use self::cipher::{Cipher, CipherId, RepromptType};
-pub use self::cipher_revision::CipherRevision;
+pub use self::cipher_revision::{CipherRevision, RevisionMode};
 #[cfg(all(test, sqlite))]
 pub use self::cipher_revision::{REVISION_MAX_AGE_SECS, REVISION_MIN_GAP_SECS, REVISIONS_KEPT};
 pub use self::collection::{Collection, CollectionCipher, CollectionId, CollectionUser};
