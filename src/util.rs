@@ -1035,3 +1035,24 @@ mod tests {
         });
     }
 }
+
+/// Reruns `test` alone in a fresh test process, where no other test can have initialised
+/// CONFIG first; returns true inside that process. For the "CONFIG stays uninitialised" guards.
+#[cfg(test)]
+pub fn in_own_process(test: &str) -> bool {
+    if env::var_os("KY_TEST_OWN_PROCESS").is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(env::current_exe().unwrap())
+        .args([test, "--exact", "--test-threads=1"])
+        .env("KY_TEST_OWN_PROCESS", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{test} in its own process:\n{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
