@@ -1853,14 +1853,28 @@ async fn delete_attachment_admin(
     delete_cipher_attachment_by_id(&cipher_id, &attachment_id, &headers, &conn, &nt).await
 }
 
-#[post("/ciphers/<cipher_id>/delete")]
-async fn delete_cipher_post(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+#[post("/ciphers/<cipher_id>/delete", data = "<data>")]
+async fn delete_cipher_post(
+    cipher_id: CipherId,
+    data: Option<Json<PasswordOrOtpData>>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    require_hard_delete_proof(data, &headers.user, &conn).await?;
     delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await
     // permanent delete
 }
 
-#[post("/ciphers/<cipher_id>/delete-admin")]
-async fn delete_cipher_post_admin(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+#[post("/ciphers/<cipher_id>/delete-admin", data = "<data>")]
+async fn delete_cipher_post_admin(
+    cipher_id: CipherId,
+    data: Option<Json<PasswordOrOtpData>>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    require_hard_delete_proof(data, &headers.user, &conn).await?;
     delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await
     // permanent delete
 }
@@ -1877,14 +1891,28 @@ async fn delete_cipher_put_admin(cipher_id: CipherId, headers: Headers, conn: Db
     // soft delete
 }
 
-#[delete("/ciphers/<cipher_id>")]
-async fn delete_cipher(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+#[delete("/ciphers/<cipher_id>", data = "<data>")]
+async fn delete_cipher(
+    cipher_id: CipherId,
+    data: Option<Json<PasswordOrOtpData>>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    require_hard_delete_proof(data, &headers.user, &conn).await?;
     delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await
     // permanent delete
 }
 
-#[delete("/ciphers/<cipher_id>/admin")]
-async fn delete_cipher_admin(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+#[delete("/ciphers/<cipher_id>/admin", data = "<data>")]
+async fn delete_cipher_admin(
+    cipher_id: CipherId,
+    data: Option<Json<PasswordOrOtpData>>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    require_hard_delete_proof(data, &headers.user, &conn).await?;
     delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await
     // permanent delete
 }
@@ -2244,6 +2272,20 @@ async fn delete_cipher_by_uuid(
 #[serde(rename_all = "camelCase")]
 struct CipherIdsData {
     ids: HashSet<CipherId>,
+    #[serde(flatten)]
+    proof: PasswordOrOtpData,
+}
+
+/// Hosted (multi-tenant) permanent delete needs the master password or the emailed code, like
+/// purge. Stock clients send neither, so single-tenant mode keeps its behaviour.
+async fn require_hard_delete_proof(proof: Option<Json<PasswordOrOtpData>>, user: &User, conn: &DbConn) -> EmptyResult {
+    if !CONFIG.is_multi_tenant() {
+        return Ok(());
+    }
+    let Some(proof) = proof else {
+        err!("No validation provided")
+    };
+    proof.into_inner().validate(user, true, conn).await
 }
 
 async fn delete_multiple_ciphers(
@@ -2254,6 +2296,10 @@ async fn delete_multiple_ciphers(
     nt: Notify<'_>,
 ) -> EmptyResult {
     let data = data.into_inner();
+
+    if matches!(delete_options, CipherDeleteOptions::HardMulti) {
+        require_hard_delete_proof(Some(Json(data.proof)), &headers.user, &conn).await?;
+    }
 
     for cipher_id in data.ids {
         if let error @ Err(_) = delete_cipher_by_uuid(&cipher_id, &headers, &conn, &delete_options, &nt).await {
