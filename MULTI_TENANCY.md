@@ -145,6 +145,37 @@ NOTIFY only makes it immediate for open sockets.
 - Mobile push needs Bitwarden's relay. Startup refuses `PUSH_ENABLED=true` until the relay
   and its terms for a commercial multi-tenant service are reviewed.
 
+### Suite keyring unlock (KyIdentity-server #420)
+
+The hosted web vault and the Krotri Vault app can unlock with the suite keyring instead of the
+master password. Every route below answers `404` in single-tenant mode.
+
+- `POST /identity/connect/authorize/keyring` starts web-client SSO with an X-Wing `keyring_pk`
+  (S256 PKCE only). `GET /identity/connect/authorize` refuses `keyring_pk` with `400`. The SSO
+  redirect always carries an explicit empty fragment, so a stale `#kh=` cannot survive it.
+- After sign-in, `POST /api/tenancy/keyring/binding` returns the pending binding once, to the
+  same device, within 60 seconds. A delivered handoff on an uninitialised account also grants
+  the one first-key allowance.
+- `POST /api/tenancy/keyring/initialize` is the only path that writes the first account key
+  (allowance or step-up). Stock clients get `403` with "Finish setting up Krotri Vault in the
+  web vault or the Krotri Vault app." on set-password, keys and user-key-id.
+- `GET /api/tenancy/keyring`, `PUT`/`DELETE /api/tenancy/keyring/wrap` and
+  `POST /api/tenancy/keyring/master-password` manage the wrap (table `user_keyrings`).
+  Adding a master password needs a fresh Krotri Account step-up. Without one they answer `403`
+  with "Confirm it's you with Krotri Account to continue"; the web vault keys on that text.
+  The wrap cannot be removed unless a master password exists. Key rotation answers `409`
+  while a wrap exists.
+- `POST /api/tenancy/keyring/step-up/start` opens a `prompt=login` popup. Its callback page
+  loads `/identity/connect/keyring-step-up.js`, which posts
+  `{type: "ky-keyring-step-up", ok}` to the opener on the same origin.
+- `GET /api/tenancy/export` adds `keyringUserKey` and `keyringKeyVersion` when a wrap exists.
+- Device deletion (account erasure, tenant purge, deauthorise) goes through
+  `delete_devices_with_tombstones`. In the same commit it writes a `device_revocations`
+  tombstone (SHA-256 of the refresh token, 100 days), so a deleted device learns it was
+  revoked. A job purges expired tombstones, bindings and step-ups.
+- Web-vault HTML is served with `Integrity-Policy: blocked-destinations=(script)`. The web
+  vault's script SRI must be deployed before this server.
+
 ## Private management API: `/internal/tenancy/v1/*`
 
 In multi mode it is served only on its own listener, `TENANCY_INTERNAL_LISTEN`: a loopback
@@ -301,6 +332,8 @@ style, as the replicas do.
 
 ```bash
 cargo test --features sqlite,s3            # tenancy ops run against SQLite
+# DB tests also run against PostgreSQL when KY_TEST_POSTGRES_DSN is set (CI sets it and
+# fails without it): KY_TEST_POSTGRES_DSN=postgresql://postgres:postgres@localhost/postgres
 cd worker && GOWORK=off go test -race ./...
 
 # Live: Rust built with PostgreSQL and `kye2e` in Docker, two multi-tenant replicas and one

@@ -23,6 +23,20 @@ jobs:
     # This is done globally to prevent rebuilds when the RUSTFLAGS env variable changes.
     env:
       RUSTFLAGS: "-Dwarnings"
+      # PostgreSQL leg of the DB tests (src/db/mod.rs TestDb); CI fails them without it.
+      KY_TEST_POSTGRES_DSN: "postgresql://postgres:postgres@localhost:5432/postgres"
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     strategy:
       fail-fast: false
       matrix:

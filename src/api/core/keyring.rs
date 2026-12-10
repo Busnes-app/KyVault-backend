@@ -88,7 +88,7 @@ pub fn valid_keyring_pk(pk: &str) -> bool {
         return false;
     };
     raw.len() == 1216
-        && raw[..1152].chunks_exact(3).all(|b| {
+        && raw[..1152].as_chunks::<3>().0.iter().all(|b| {
             let (b0, b1, b2) = (u16::from(b[0]), u16::from(b[1]), u16::from(b[2]));
             (b0 | (b1 & 0x0f) << 8) < 3329 && (b1 >> 4 | b2 << 4) < 3329
         })
@@ -104,10 +104,10 @@ pub fn check_keyring_start(client_id: &str, method: &str, state: &str, pk: Optio
     if client_id != "web" || method != "S256" || state.starts_with(STEP_UP_PREFIX) {
         err_code!("Unsupported keyring authorize request", 400)
     }
-    match pk.filter(|pk| valid_keyring_pk(pk)) {
-        Some(pk) => Ok(pk.to_owned()),
-        None => err_code!("Invalid keyring_pk", 400),
-    }
+    let Some(pk) = pk.filter(|pk| valid_keyring_pk(pk)) else {
+        err_code!("Invalid keyring_pk", 400)
+    };
+    Ok(pk.to_owned())
 }
 
 /// Hosted `oidc-signin`: every callback but a keyring sign-in ends its `Location` with an explicit
@@ -222,7 +222,7 @@ pub struct PendingBinding {
 
 /// The binding ky-ui's `consumeHandoff` rebuilds the handoff transcript from (`HandoffBinding`).
 pub fn binding_for(
-    flow: KeyringFlow,
+    flow: &KeyringFlow,
     has_wrap: bool,
     auth: &OIDCAuthenticatedUser,
     export_only: bool,
@@ -630,7 +630,7 @@ async fn step_up_start(
     let verifier = random();
     let challenge = PkceCodeChallenge::from_code_verifier_sha256(&PkceCodeVerifier::new(verifier.clone()));
     let state = format!("{STEP_UP_PREFIX}{}", random());
-    let binding_hash = crate::api::identity::set_binding_cookie(cookies, &secure);
+    let binding_hash = crate::api::identity::set_binding_cookie(cookies, secure.https);
     let (mut url, sso_auth) = Client::authorize_url(
         OIDCState::from(state.clone()),
         OIDCCodeChallenge::from(challenge.as_str().to_owned()),
@@ -1101,7 +1101,7 @@ pub(crate) mod db_tests {
             };
             let expected = |has_wrap, export_only| -> bool {
                 let b: Value =
-                    serde_json::from_str(&binding_for(flow(), has_wrap, &auth, export_only).binding).unwrap();
+                    serde_json::from_str(&binding_for(&flow(), has_wrap, &auth, export_only).binding).unwrap();
                 b["handoff_expected"].as_bool().unwrap()
             };
             assert!(expected(false, false) && expected(true, false));

@@ -85,6 +85,6 @@ pub use self::tenant::{
 pub use self::two_factor::{TwoFactor, TwoFactorType};
 pub use self::two_factor_duo_context::TwoFactorDuoContext;
 pub use self::two_factor_incomplete::TwoFactorIncomplete;
-#[cfg(test)]
+#[cfg(all(test, any(sqlite, postgresql)))]
 pub use self::user::insert_keypair_tx;
 pub use self::user::{Invitation, KeyId, SsoUser, User, UserId, UserKdfType, UserPatch, UserStampException};

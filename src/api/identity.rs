@@ -445,7 +445,7 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
     let keyring_binding = match keyring_flow {
         Some(flow) => {
             let has_wrap = user.keyring_wrap(conn).await.is_some();
-            Some(keyring::binding_for(flow, has_wrap, &user_infos, export_only))
+            Some(keyring::binding_for(&flow, has_wrap, &user_infos, export_only))
         }
         None => None,
     };
@@ -1416,7 +1416,7 @@ pub(in crate::api) fn check_binding_cookie(sso_auth: &SsoAuth, cookies: &CookieJ
 }
 
 /// Sets the browser-binding cookie and returns the hash stored on `sso_auth`.
-pub(in crate::api) fn set_binding_cookie(cookies: &CookieJar<'_>, secure: &Secure) -> String {
+pub(in crate::api) fn set_binding_cookie(cookies: &CookieJar<'_>, https: bool) -> String {
     let binding_token = data_encoding::BASE64URL_NOPAD.encode(&crypto::get_random_bytes::<32>());
     let binding_hash = crypto::sha256_hex(binding_token.as_bytes());
     cookies.add(
@@ -1425,7 +1425,7 @@ pub(in crate::api) fn set_binding_cookie(cookies: &CookieJar<'_>, secure: &Secur
             .max_age(time::Duration::seconds(sso::SSO_AUTH_EXPIRATION.num_seconds()))
             .same_site(SameSite::Lax) // Lax is needed because the IdP runs on a different FQDN
             .http_only(true)
-            .secure(secure.https)
+            .secure(https)
             .build(),
     );
     binding_hash
@@ -1482,7 +1482,7 @@ async fn authorize(data: AuthorizeData, cookies: &CookieJar<'_>, secure: Secure,
 
     // Generate browser-binding token. Stored hashed in DB; raw value handed to the browser as a cookie.
     // Validated on /connect/oidc-signin
-    let binding_hash = set_binding_cookie(cookies, &secure);
+    let binding_hash = set_binding_cookie(cookies, secure.https);
     let auth_url =
         sso::authorize_url(state, code_challenge, &client_id, &redirect_uri, Some(binding_hash), None, conn).await?;
 
@@ -1507,7 +1507,7 @@ async fn authorize_keyring(
         data.keyring_pk.as_deref(),
     )?;
     let fresh = data.fresh.as_deref() == Some("1");
-    let binding_hash = set_binding_cookie(cookies, &secure);
+    let binding_hash = set_binding_cookie(cookies, secure.https);
     let url = sso::authorize_url(
         data.state,
         data.code_challenge,
