@@ -3540,15 +3540,18 @@ mod tests {
         let stored = ciphers::table.find(&item.uuid).first::<Cipher>(c).unwrap();
         assert_eq!(stored.data, "0123456789");
 
-        // 6. Shrinking / zero-delta updates (including soft-delete) succeed even with an expired grant.
-        let mut shrunk = stored;
+        // 6. Zero-delta updates (soft-delete) succeed even with an expired grant. A shrinking
+        // overwrite does not: its old ciphertext must be kept as a revision, which is growth.
+        let mut shrunk = ciphers::table.find(&item.uuid).first::<Cipher>(c).unwrap();
         shrunk.data = "01234".to_owned();
-        shrunk.deleted_at = Some(naive(NOW));
-        Tenant::save_cipher_enforcing_grant_inner(c, "t1", &shrunk, &[], 900, &served, 10, NOW).unwrap();
+        assert!(Tenant::save_cipher_enforcing_grant_inner(c, "t1", &shrunk, &[], 900, &served, 10, NOW).is_err());
+        let mut trashed = stored;
+        trashed.deleted_at = Some(naive(NOW));
+        Tenant::save_cipher_enforcing_grant_inner(c, "t1", &trashed, &[], 900, &served, 10, NOW).unwrap();
         let stored = ciphers::table.find(&item.uuid).first::<Cipher>(c).unwrap();
-        assert_eq!(stored.data, "01234");
+        assert_eq!(stored.data, "0123456789");
         assert!(stored.deleted_at.is_some());
-        assert_eq!(committed_bytes(c, "t1").unwrap(), 9);
+        assert_eq!(committed_bytes(c, "t1").unwrap(), 14);
 
         // 7. Active cipher quota is enforced atomically under the tenant lock on create and restore.
         diesel::update(tenants::table.find("t1"))
