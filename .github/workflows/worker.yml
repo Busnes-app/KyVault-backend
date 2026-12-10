@@ -10,6 +10,8 @@ on:
     branches: [main]
     paths: ['worker/**', 'scripts/check-pqc-tls.sh', '.github/workflows/worker.yml']
   pull_request:
+  merge_group:
+    types: [checks_requested]
 
 jobs:
   test:
