@@ -790,7 +790,14 @@ func startReplica(t *testing.T, name, dataDir string, envs []string) {
 	for _, e := range envs {
 		args = append(args, "-e", e)
 	}
-	args = append(args, rustImage, "/target/debug/vaultwarden")
+	// KYVAULT_E2E_BIN pins one built binary: the shared target volume can be rebuilt from
+	// another branch while a long run (the stock-iOS gate) is still going.
+	bin := "/target/debug/vaultwarden"
+	if b := os.Getenv("KYVAULT_E2E_BIN"); b != "" {
+		args = append(args, "-v", b+":/vaultwarden:ro")
+		bin = "/vaultwarden"
+	}
+	args = append(args, rustImage, bin)
 	run(t, "docker", args...)
 }
 

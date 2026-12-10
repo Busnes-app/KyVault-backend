@@ -1,0 +1,36 @@
+# The UI-test runner for the stock-iOS gate. GateHost only exists because a UI-test bundle needs a
+# host target; the tests drive the installed stock app (com.8bit.bitwarden).
+name: IOSGate
+options:
+  bundleIdPrefix: app.krotri.iosgate
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  CODE_SIGNING_ALLOWED: "NO"
+  SWIFT_VERSION: "5.0"
+targets:
+  GateHost:
+    type: application
+    platform: iOS
+    sources: [GateHost]
+    info:
+      path: GateHost/Info.plist
+      properties:
+        UILaunchScreen: {}
+  GateUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [GateUITests]
+    dependencies:
+      - target: GateHost
+    settings:
+      TEST_TARGET_NAME: GateHost
+      GENERATE_INFOPLIST_FILE: "YES"
+schemes:
+  GateUITests:
+    build:
+      targets:
+        GateHost: all
+        GateUITests: [test]
+    test:
+      targets: [GateUITests]
