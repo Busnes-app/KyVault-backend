@@ -67,6 +67,19 @@ Two processes share one PostgreSQL database:
   deletion (KyIdentity erasure is the only way) and custom Duo. A test fails when a
   route is added or removed without updating the list, so upstream merges add no hosted
   surface until it is reviewed.
+- **Destructive actions take a KyIdentity factor step-up** (`src/api/core/step_up.rs`, the
+  reference is KyPost `FactorProof`). Permanent delete, bulk permanent delete, attachment delete
+  and personal purge answer `400 kyStepUp.challenge` until the client calls
+  `POST /api/accounts/step-up/start` (binding cookie, KyIdentity authorize URL with
+  `prompt=login`, `max_age=0`, `acr_values=urn:kysignon:acr:mfa`), the user signs in again and
+  the `oidc-signin` callback sees `acr=mfa`, `mfa` plus `otp`, push or WebAuthn in `amr`, no
+  recovery code, `auth_time` after the start and the user's own KyIdentity subject. The request
+  is then replayed with `X-Ky-Step-Up`: the grant holds for that action and device only, for
+  two minutes, once. The master password and emailed code are not accepted here. An attachment
+  whose upload never landed rolls back without a grant. Stock clients get the message telling
+  them to use the web app; moving items to the trash stays open, and the trash empties itself
+  after `TRASH_AUTO_DELETE_DAYS` (30 unless set). Overwriting an item (`PUT /api/ciphers/<id>`)
+  is not gated; server-side item history is the planned bound.
 - Sends and emergency access are always off in multi-tenant mode (D17): startup refuses
   `TENANCY_ALLOW_EMERGENCY_ACCESS=true`. Reinvite and accept also check that grantor and
   grantee share a tenant.
@@ -241,6 +254,7 @@ and `oidcverify` (RS256 back-channel logout).
 | `TENANCY_INTERNAL_API_SECRET` | — | ≥ 64 chars, at least 10 distinct (`openssl rand -hex 32`), shared with the worker |
 | `TENANCY_INTERNAL_LISTEN` | — | Private `ip:port` for `/internal/tenancy/v1/*`, not `ROCKET_PORT` |
 | `TENANCY_AUTHORITY_MAX_AGE_SECS` | `900` | 60–900 |
+| `TRASH_AUTO_DELETE_DAYS` | `30` in multi mode | Days before trashed items are deleted for good; `0` keeps them forever (not recommended) |
 | `TENANCY_PG_NOTIFY_ENABLED` | `true` | Cross-replica disconnects |
 | `TENANCY_PG_NOTIFY_CHANNEL` | `kyvault_notify` | `[a-z0-9_]{1,63}` |
 | `TENANCY_MAX_IMPORT_CIPHERS` / `TENANCY_MAX_IMPORT_FOLDERS` | `5000` / `500` | Per import request |
