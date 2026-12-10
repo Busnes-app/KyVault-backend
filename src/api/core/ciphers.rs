@@ -13,7 +13,13 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{self, ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType, core::log_event},
+    api::{
+        self, ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType,
+        core::{
+            log_event,
+            step_up::{self, StepUpGrant},
+        },
+    },
     auth::ClientVersion,
     auth::{Headers, OrgIdGuard, OwnerHeaders},
     config::PathType,
@@ -1696,6 +1702,17 @@ async fn save_attachment(
     Ok((cipher, conn))
 }
 
+/// Whether the attachment's object exists; an unreadable store counts as content (fail closed).
+async fn attachment_has_content(attachment: &Attachment, conn: &DbConn) -> bool {
+    let Ok(path) = attachment.resolve_file_path(conn).await else {
+        return true;
+    };
+    match CONFIG.opendal_operator_for_path_type(&PathType::Attachments) {
+        Ok(operator) => operator.exists(&path).await.unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
 /// Undoes a failed upload. Hosted uploads hand the object to the cleanup worker.
 async fn abandon_upload(
     storage_path: &str,
@@ -1805,7 +1822,8 @@ async fn post_attachment_share(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    delete_cipher_attachment_by_id(&cipher_id, &attachment_id, &headers, &conn, &nt).await?;
+    // Moving an item into an organisation replaces its attachments; not mounted in multi-tenant mode.
+    delete_cipher_attachment_by_id(&cipher_id, &attachment_id, None, &headers, &conn, &nt).await?;
     post_attachment(cipher_id, data, headers, conn, nt).await
 }
 
@@ -1813,68 +1831,74 @@ async fn post_attachment_share(
 async fn delete_attachment_post_admin(
     cipher_id: CipherId,
     attachment_id: AttachmentId,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    delete_attachment(cipher_id, attachment_id, headers, conn, nt).await
+    delete_attachment(cipher_id, attachment_id, grant, headers, conn, nt).await
 }
 
 #[post("/ciphers/<cipher_id>/attachment/<attachment_id>/delete")]
 async fn delete_attachment_post(
     cipher_id: CipherId,
     attachment_id: AttachmentId,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    delete_attachment(cipher_id, attachment_id, headers, conn, nt).await
+    delete_attachment(cipher_id, attachment_id, grant, headers, conn, nt).await
 }
 
 #[delete("/ciphers/<cipher_id>/attachment/<attachment_id>")]
 async fn delete_attachment(
     cipher_id: CipherId,
     attachment_id: AttachmentId,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    delete_cipher_attachment_by_id(&cipher_id, &attachment_id, &headers, &conn, &nt).await
+    delete_cipher_attachment_by_id(&cipher_id, &attachment_id, Some(&grant), &headers, &conn, &nt).await
 }
 
 #[delete("/ciphers/<cipher_id>/attachment/<attachment_id>/admin")]
 async fn delete_attachment_admin(
     cipher_id: CipherId,
     attachment_id: AttachmentId,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    delete_cipher_attachment_by_id(&cipher_id, &attachment_id, &headers, &conn, &nt).await
+    delete_cipher_attachment_by_id(&cipher_id, &attachment_id, Some(&grant), &headers, &conn, &nt).await
 }
 
-#[post("/ciphers/<cipher_id>/delete", data = "<data>")]
+#[post("/ciphers/<cipher_id>/delete")]
 async fn delete_cipher_post(
     cipher_id: CipherId,
-    data: Option<Json<PasswordOrOtpData>>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    require_hard_delete_proof(data, &headers.user, &conn).await?;
+    step_up::require(format!("cipher.delete:{cipher_id}"), &grant, &headers.user.uuid, &headers.device.uuid, &conn)
+        .await?;
     delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await
     // permanent delete
 }
 
-#[post("/ciphers/<cipher_id>/delete-admin", data = "<data>")]
+#[post("/ciphers/<cipher_id>/delete-admin")]
 async fn delete_cipher_post_admin(
     cipher_id: CipherId,
-    data: Option<Json<PasswordOrOtpData>>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    require_hard_delete_proof(data, &headers.user, &conn).await?;
+    step_up::require(format!("cipher.delete:{cipher_id}"), &grant, &headers.user.uuid, &headers.device.uuid, &conn)
+        .await?;
     delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await
     // permanent delete
 }
@@ -1891,28 +1915,30 @@ async fn delete_cipher_put_admin(cipher_id: CipherId, headers: Headers, conn: Db
     // soft delete
 }
 
-#[delete("/ciphers/<cipher_id>", data = "<data>")]
+#[delete("/ciphers/<cipher_id>")]
 async fn delete_cipher(
     cipher_id: CipherId,
-    data: Option<Json<PasswordOrOtpData>>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    require_hard_delete_proof(data, &headers.user, &conn).await?;
+    step_up::require(format!("cipher.delete:{cipher_id}"), &grant, &headers.user.uuid, &headers.device.uuid, &conn)
+        .await?;
     delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await
     // permanent delete
 }
 
-#[delete("/ciphers/<cipher_id>/admin", data = "<data>")]
+#[delete("/ciphers/<cipher_id>/admin")]
 async fn delete_cipher_admin(
     cipher_id: CipherId,
-    data: Option<Json<PasswordOrOtpData>>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    require_hard_delete_proof(data, &headers.user, &conn).await?;
+    step_up::require(format!("cipher.delete:{cipher_id}"), &grant, &headers.user.uuid, &headers.device.uuid, &conn)
+        .await?;
     delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await
     // permanent delete
 }
@@ -1920,66 +1946,72 @@ async fn delete_cipher_admin(
 #[delete("/ciphers", data = "<data>")]
 async fn delete_cipher_selected(
     data: Json<CipherIdsData>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    delete_multiple_ciphers(data, headers, conn, CipherDeleteOptions::HardMulti, nt).await
+    delete_multiple_ciphers(data, grant, headers, conn, CipherDeleteOptions::HardMulti, nt).await
     // permanent delete
 }
 
 #[post("/ciphers/delete", data = "<data>")]
 async fn delete_cipher_selected_post(
     data: Json<CipherIdsData>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    delete_multiple_ciphers(data, headers, conn, CipherDeleteOptions::HardMulti, nt).await
+    delete_multiple_ciphers(data, grant, headers, conn, CipherDeleteOptions::HardMulti, nt).await
     // permanent delete
 }
 
 #[put("/ciphers/delete", data = "<data>")]
 async fn delete_cipher_selected_put(
     data: Json<CipherIdsData>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    delete_multiple_ciphers(data, headers, conn, CipherDeleteOptions::SoftMulti, nt).await
+    delete_multiple_ciphers(data, grant, headers, conn, CipherDeleteOptions::SoftMulti, nt).await
     // soft delete
 }
 
 #[delete("/ciphers/admin", data = "<data>")]
 async fn delete_cipher_selected_admin(
     data: Json<CipherIdsData>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    delete_multiple_ciphers(data, headers, conn, CipherDeleteOptions::HardMulti, nt).await
+    delete_multiple_ciphers(data, grant, headers, conn, CipherDeleteOptions::HardMulti, nt).await
     // permanent delete
 }
 
 #[post("/ciphers/delete-admin", data = "<data>")]
 async fn delete_cipher_selected_post_admin(
     data: Json<CipherIdsData>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    delete_multiple_ciphers(data, headers, conn, CipherDeleteOptions::HardMulti, nt).await
+    delete_multiple_ciphers(data, grant, headers, conn, CipherDeleteOptions::HardMulti, nt).await
     // permanent delete
 }
 
 #[put("/ciphers/delete-admin", data = "<data>")]
 async fn delete_cipher_selected_put_admin(
     data: Json<CipherIdsData>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    delete_multiple_ciphers(data, headers, conn, CipherDeleteOptions::SoftMulti, nt).await
+    delete_multiple_ciphers(data, grant, headers, conn, CipherDeleteOptions::SoftMulti, nt).await
     // soft delete
 }
 
@@ -2147,14 +2179,19 @@ async fn purge_org_vault(
 #[post("/ciphers/purge", data = "<data>")]
 async fn purge_personal_vault(
     data: Json<PasswordOrOtpData>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
     let data: PasswordOrOtpData = data.into_inner();
+    // Hosted takes a KyIdentity factor step-up instead of the master password or emailed code.
+    if CONFIG.is_multi_tenant() {
+        step_up::require("vault.purge".to_owned(), &grant, &headers.user.uuid, &headers.device.uuid, &conn).await?;
+    } else {
+        data.validate(&headers.user, true, &conn).await?;
+    }
     let mut user = headers.user;
-
-    data.validate(&user, true, &conn).await?;
 
     for cipher in Cipher::find_owned_by_user(&user.uuid, &conn).await {
         cipher.delete(&conn).await?;
@@ -2272,33 +2309,20 @@ async fn delete_cipher_by_uuid(
 #[serde(rename_all = "camelCase")]
 struct CipherIdsData {
     ids: HashSet<CipherId>,
-    #[serde(flatten)]
-    proof: PasswordOrOtpData,
-}
-
-/// Hosted (multi-tenant) permanent delete needs the master password or the emailed code, like
-/// purge. Stock clients send neither, so single-tenant mode keeps its behaviour.
-async fn require_hard_delete_proof(proof: Option<Json<PasswordOrOtpData>>, user: &User, conn: &DbConn) -> EmptyResult {
-    if !CONFIG.is_multi_tenant() {
-        return Ok(());
-    }
-    let Some(proof) = proof else {
-        err!("No validation provided")
-    };
-    proof.into_inner().validate(user, true, conn).await
 }
 
 async fn delete_multiple_ciphers(
     data: Json<CipherIdsData>,
+    grant: StepUpGrant,
     headers: Headers,
     conn: DbConn,
     delete_options: CipherDeleteOptions,
     nt: Notify<'_>,
 ) -> EmptyResult {
     let data = data.into_inner();
-
     if matches!(delete_options, CipherDeleteOptions::HardMulti) {
-        require_hard_delete_proof(Some(Json(data.proof)), &headers.user, &conn).await?;
+        let action = step_up::bulk_delete_action(data.ids.iter().map(|id| id.as_str()));
+        step_up::require(action, &grant, &headers.user.uuid, &headers.device.uuid, &conn).await?;
     }
 
     for cipher_id in data.ids {
@@ -2388,6 +2412,7 @@ async fn restore_multiple_ciphers(
 async fn delete_cipher_attachment_by_id(
     cipher_id: &CipherId,
     attachment_id: &AttachmentId,
+    grant: Option<&StepUpGrant>,
     headers: &Headers,
     conn: &DbConn,
     nt: &Notify<'_>,
@@ -2406,6 +2431,21 @@ async fn delete_cipher_attachment_by_id(
 
     if !cipher.is_write_accessible_to_user(&headers.user.uuid, conn).await {
         err!("Cipher cannot be deleted by user")
+    }
+
+    // An attachment whose upload never landed holds nothing, so clients may roll it back freely.
+    if let Some(grant) = grant
+        && CONFIG.is_multi_tenant()
+        && attachment_has_content(&attachment, conn).await
+    {
+        step_up::require(
+            format!("attachment.delete:{cipher_id}:{attachment_id}"),
+            grant,
+            &headers.user.uuid,
+            &headers.device.uuid,
+            conn,
+        )
+        .await?;
     }
 
     // Delete attachment

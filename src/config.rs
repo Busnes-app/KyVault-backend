@@ -342,6 +342,12 @@ macro_rules! make_config {
                 config.org_creation_users = config.org_creation_users.trim().to_lowercase();
 
 
+                // Hosted trash empties itself after 30 days, like Bitwarden cloud; an explicit
+                // TRASH_AUTO_DELETE_DAYS still wins.
+                if config.trash_auto_delete_days.is_none() && config.tenancy_mode.eq_ignore_ascii_case("multi") {
+                    config.trash_auto_delete_days = Some(30);
+                }
+
                 // Copy the values from the deprecated flags to the new ones
                 if config.http_request_block_regex.is_none() {
                     config.http_request_block_regex = config.icon_blacklist_regex.clone();
@@ -639,7 +645,7 @@ make_config! {
         user_send_limit:        i64,    true,   option;
 
         /// Trash auto-delete days |> Number of days to wait before auto-deleting a trashed item.
-        /// If unset or 0, trashed items are not auto-deleted. This setting applies globally, so make
+        /// If unset or 0, trashed items are not auto-deleted (unset means 30 with TENANCY_MODE=multi). This setting applies globally, so make
         /// sure to inform all users of any changes to this setting.
         trash_auto_delete_days: u16,    true,   option;
 
@@ -2224,6 +2230,19 @@ mod tests {
         .unwrap();
         assert_eq!(PRODUCT_NAME, own["products"]["kyvault"]["name"]);
         assert_eq!(OPERATOR_LINE, own["strings"]["operatorLine"]);
+    }
+
+    #[test]
+    fn hosted_trash_auto_deletes_after_30_days() {
+        let build = |mode: &str, days: Option<u16>| {
+            let mut b = ConfigBuilder::default();
+            b.tenancy_mode = Some(mode.to_owned());
+            b.trash_auto_delete_days = days;
+            b.build().trash_auto_delete_days
+        };
+        assert_eq!(build("multi", None), Some(30));
+        assert_eq!(build("single", None), None, "self-hosted keeps upstream's default");
+        assert_eq!(build("multi", Some(7)), Some(7), "an explicit value wins");
     }
 
     #[test]

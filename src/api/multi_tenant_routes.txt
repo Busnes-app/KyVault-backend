@@ -57,6 +57,7 @@ PUT /api/ciphers/delete
 PUT /api/ciphers/<cipher_id>/restore
 PUT /api/ciphers/restore
 POST /api/ciphers/purge
+POST /api/accounts/step-up/start
 POST /api/ciphers/move
 PUT /api/ciphers/move
 PUT /api/ciphers/<cipher_id>/archive

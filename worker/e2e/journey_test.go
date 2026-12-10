@@ -598,48 +598,129 @@ func TestLiveHostedJourney(t *testing.T) {
 		}
 	})
 
-	t.Run("4z permanent delete needs the master password", func(t *testing.T) {
+	t.Run("4z permanent delete needs a KyIdentity factor step-up", func(t *testing.T) {
 		tok := signedIn(t, e.ssoSignIn(t, r1, alice.claims(), alice.device())).AccessToken
-		good := masterPasswordHash(masterKey(alice.password, alice.email, kdfIterations), alice.password)
-		bad := masterPasswordHash(masterKey("a guessed master password", alice.email, kdfIterations), "a guessed master password")
-		body := func(h string) []byte { return []byte(`{"masterPasswordHash":"` + h + `"}`) }
-		gone := func(id string) bool {
-			return e.num(t, "SELECT count(*) FROM ciphers WHERE uuid = $1", id) == 0
-		}
+		withGrant := func(c string) map[string]string { return with2(bearer(tok), "X-Ky-Step-Up", c) }
+		gone := func(id string) bool { return e.num(t, "SELECT count(*) FROM ciphers WHERE uuid = $1", id) == 0 }
+		good := func() map[string]any { return factorClaims(alice.claims(), mfaACR, "pwd", "otp", "mfa") }
 		one := alice.addItem(t, r1, tok, "hard delete one")
 		two := alice.addItem(t, r1, tok, "hard delete two")
-		for _, c := range []struct{ m, p string }{{"DELETE", "/api/ciphers/" + one}, {"POST", "/api/ciphers/" + one + "/delete"},
-			{"DELETE", "/api/ciphers/" + one + "/admin"}, {"POST", "/api/ciphers/" + one + "/delete-admin"}} {
-			for _, b := range [][]byte{nil, body(bad), []byte(`{}`)} {
-				if r := call(t, c.m, r1+c.p, bearer(tok), b); r.code == 200 {
-					t.Fatalf("%s %s with %s: %d %s", c.m, c.p, b, r.code, r.body)
-				}
-			}
+
+		// Every permanent-delete route refuses without a grant, with a challenge for the client.
+		for _, c := range []struct{ m, p string }{{"DELETE", "/api/ciphers/" + one}, {"POST", "/api/ciphers/" + one + "/delete"}} {
+			refusedChallenge(t, call(t, c.m, r1+c.p, bearer(tok), nil))
+			refusedChallenge(t, call(t, c.m, r1+c.p, bearer(tok), []byte(`{"masterPasswordHash":"x","otp":"123456"}`)))
 		}
-		ids := fmt.Sprintf(`{"ids":["%s","%s"]`, one, two)
-		for _, c := range []struct{ m, p string }{{"DELETE", "/api/ciphers"}, {"POST", "/api/ciphers/delete"},
+		ids := fmt.Sprintf(`{"ids":["%s","%s"]}`, one, two)
+		for _, c := range []struct{ m, p string }{{"DELETE", "/api/ciphers"}, {"POST", "/api/ciphers/delete"}} {
+			refusedChallenge(t, call(t, c.m, r1+c.p, bearer(tok), []byte(ids)))
+		}
+		// The admin variants stay unmounted in multi-tenant mode.
+		for _, c := range []struct{ m, p string }{{"DELETE", "/api/ciphers/" + one + "/admin"}, {"POST", "/api/ciphers/" + one + "/delete-admin"},
 			{"DELETE", "/api/ciphers/admin"}, {"POST", "/api/ciphers/delete-admin"}} {
-			for _, b := range []string{ids + `}`, ids + `,"masterPasswordHash":"` + bad + `"}`} {
-				if r := call(t, c.m, r1+c.p, bearer(tok), []byte(b)); r.code == 200 {
-					t.Fatalf("%s %s with %s: %d %s", c.m, c.p, b, r.code, r.body)
-				}
+			if r := call(t, c.m, r1+c.p, bearer(tok), []byte(ids)); r.code == 200 {
+				t.Fatalf("%s %s is mounted: %d", c.m, c.p, r.code)
 			}
 		}
-		if gone(one) || gone(two) {
-			t.Fatal("a delete without the master password removed an item")
+		refusedChallenge(t, call(t, "POST", r1+"/api/ciphers/purge", bearer(tok), []byte(`{"masterPasswordHash":"x"}`)))
+		if r := call(t, "DELETE", r1+"/api/ciphers/"+one, withGrant("made-up"), nil); r.code == 200 || gone(one) {
+			t.Fatalf("made-up grant: %d %s", r.code, r.body)
 		}
+
+		// A password alone, a recovery code, a device assertion, an older session, another
+		// account or a callback in another browser never confirms, and a refusal burns the challenge.
+		for name, c := range map[string]map[string]any{
+			"password only":    factorClaims(alice.claims(), "urn:kysignon:acr:pwd", "pwd"),
+			"recovery code":    factorClaims(alice.claims(), mfaACR, "pwd", "urn:kysignon:amr:recovery", "mfa"),
+			"device assertion": factorClaims(alice.claims(), mfaACR, "hwk", "user", "mfa"),
+			"older session":    with(good(), "auth_time", time.Now().Unix()-600),
+			"another account":  factorClaims(carol.claims(), mfaACR, "pwd", "otp", "mfa"),
+		} {
+			ch := refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+one, bearer(tok), nil))
+			if got := e.stepUp(t, r2, tok, ch, c, true); got != "refused" {
+				t.Fatalf("%s confirmed a step-up", name)
+			}
+			if r := call(t, "DELETE", r1+"/api/ciphers/"+one, withGrant(ch), nil); r.code == 200 || gone(one) {
+				t.Fatalf("%s: delete with the refused challenge: %d %s", name, r.code, r.body)
+			}
+		}
+		ch := refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+one, bearer(tok), nil))
+		if got := e.stepUp(t, r2, tok, ch, good(), false); got != "refused" {
+			t.Fatal("a callback without the binding cookie confirmed a step-up")
+		}
+
 		// Moving to the trash stays open.
 		if r := call(t, "PUT", r1+"/api/ciphers/"+one+"/delete", bearer(tok), nil); r.code != 200 {
 			t.Fatalf("soft delete: %d %s", r.code, r.body)
 		}
-		if r := call(t, "PUT", r1+"/api/ciphers/delete", bearer(tok), []byte(ids+`}`)); r.code != 200 {
+		if r := call(t, "PUT", r1+"/api/ciphers/delete", bearer(tok), []byte(ids)); r.code != 200 {
 			t.Fatalf("bulk soft delete: %d %s", r.code, r.body)
 		}
-		if r := call(t, "DELETE", r1+"/api/ciphers/"+one, bearer(tok), body(good)); r.code != 200 || !gone(one) {
-			t.Fatalf("delete with the master password: %d %s", r.code, r.body)
+
+		// A fresh factor confirms one action, once, on any replica.
+		ch = refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+one, bearer(tok), nil))
+		if got := e.stepUp(t, r2, tok, ch, good(), true); got != "ok" {
+			t.Fatal("a fresh OTP sign-in did not confirm the step-up")
 		}
-		if r := call(t, "DELETE", r1+"/api/ciphers", bearer(tok), []byte(`{"ids":["`+two+`"],"masterPasswordHash":"`+good+`"}`)); r.code != 200 || !gone(two) {
-			t.Fatalf("bulk delete with the master password: %d %s", r.code, r.body)
+		if r := call(t, "DELETE", r2+"/api/ciphers/"+two, withGrant(ch), nil); r.code == 200 || gone(two) {
+			t.Fatalf("grant spent on another item: %d %s", r.code, r.body)
+		}
+		if r := call(t, "POST", r2+"/api/ciphers/"+one+"/delete", withGrant(ch), nil); r.code != 200 || !gone(one) {
+			t.Fatalf("delete with the grant: %d %s", r.code, r.body)
+		}
+		three := alice.addItem(t, r1, tok, "hard delete three")
+		if r := call(t, "DELETE", r1+"/api/ciphers/"+three, withGrant(ch), nil); r.code == 200 || gone(three) {
+			t.Fatalf("grant spent twice: %d %s", r.code, r.body)
+		}
+
+		// Bulk: the grant names the exact set.
+		set := fmt.Sprintf(`{"ids":["%s","%s"]}`, three, two)
+		ch = refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers", bearer(tok), []byte(set)))
+		if got := e.stepUp(t, r1, tok, ch, factorClaims(alice.claims(), mfaACR, "urn:kysignon:amr:webauthn", "mfa"), true); got != "ok" {
+			t.Fatal("a passkey sign-in did not confirm the step-up")
+		}
+		if r := call(t, "DELETE", r1+"/api/ciphers", withGrant(ch), []byte(`{"ids":["`+two+`"]}`)); r.code == 200 || gone(two) {
+			t.Fatalf("bulk grant spent on a subset: %d %s", r.code, r.body)
+		}
+		if r := call(t, "POST", r1+"/api/ciphers/delete", withGrant(ch), []byte(fmt.Sprintf(`{"ids":["%s","%s"]}`, two, three))); r.code != 200 || !gone(two) || !gone(three) {
+			t.Fatalf("bulk delete with the grant: %d %s", r.code, r.body)
+		}
+
+		// Attachments: a record whose upload never landed rolls back freely; stored content needs a grant.
+		four := alice.addItem(t, r1, tok, "attachment holder")
+		attach := func() string {
+			r, err := callErrAttach(r1, tok, four, 64)
+			must(t, err)
+			var a struct {
+				AttachmentID string `json:"attachmentId"`
+			}
+			r.json(t, &a)
+			return a.AttachmentID
+		}
+		pending := attach()
+		if r := call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+pending, bearer(tok), nil); r.code != 200 {
+			t.Fatalf("rollback of an unuploaded attachment: %d %s", r.code, r.body)
+		}
+		stored := attach()
+		if r := uploadAttachment(t, r1, tok, four, stored, 64); r.code != 200 {
+			t.Fatalf("upload: %d %s", r.code, r.body)
+		}
+		attGone := func() bool { return e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", stored) == 0 }
+		refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+stored, bearer(tok), nil))
+		ch = refusedChallenge(t, call(t, "POST", r1+"/api/ciphers/"+four+"/attachment/"+stored+"/delete", bearer(tok), nil))
+		if attGone() || e.stepUp(t, r1, tok, ch, good(), true) != "ok" {
+			t.Fatal("attachment step-up")
+		}
+		if r := call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+stored, withGrant(ch), nil); r.code != 200 || !attGone() {
+			t.Fatalf("attachment delete with the grant: %d %s", r.code, r.body)
+		}
+		// Leave alice's vault as the export below expects it.
+		ch = refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+four, bearer(tok), nil))
+		if e.stepUp(t, r1, tok, ch, good(), true) != "ok" {
+			t.Fatal("cleanup step-up")
+		}
+		if r := call(t, "DELETE", r1+"/api/ciphers/"+four, withGrant(ch), nil); r.code != 200 || !gone(four) {
+			t.Fatalf("cleanup delete: %d %s", r.code, r.body)
 		}
 	})
 

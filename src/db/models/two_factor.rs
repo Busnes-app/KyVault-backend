@@ -5,7 +5,7 @@ use webauthn_rs_core::proto::CredentialV3;
 use webauthn_rs_proto::{AttestationFormat, RegisteredExtensions};
 
 use crate::{
-    api::{EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
+    api::{ApiResult, EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
     db::{DbConn, schema::twofactor},
     error::MapResult,
 };
@@ -45,6 +45,8 @@ pub enum TwoFactorType {
 
     // Special type for Protected Actions verification via email
     ProtectedActions = 2000,
+    // Hosted KyIdentity step-up challenge (api::core::step_up)
+    StepUp = 2001,
 }
 
 /// Local methods
@@ -122,6 +124,22 @@ impl TwoFactor {
             diesel::delete(twofactor::table.filter(twofactor::uuid.eq(self.uuid)))
                 .execute(conn)
                 .map_res("Error deleting twofactor")
+        })
+        .await
+    }
+
+    /// Replaces this row's data with `new`, or deletes the row when `new` is `None`, only while its
+    /// data is still `self.data`. False when another request changed or removed it first.
+    pub async fn swap_data(&self, new: Option<String>, conn: &DbConn) -> ApiResult<bool> {
+        let (uuid, old) = (self.uuid.clone(), self.data.clone());
+        conn.run(move |conn| {
+            let row = twofactor::table.filter(twofactor::uuid.eq(uuid)).filter(twofactor::data.eq(old));
+            match new {
+                Some(data) => diesel::update(row).set(twofactor::data.eq(data)).execute(conn),
+                None => diesel::delete(row).execute(conn),
+            }
+            .map(|n| n == 1)
+            .map_res("Error updating twofactor")
         })
         .await
     }
