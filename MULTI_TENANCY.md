@@ -68,8 +68,8 @@ Two processes share one PostgreSQL database:
   route is added or removed without updating the list, so upstream merges add no hosted
   surface until it is reviewed.
 - **Destructive actions take a KyIdentity factor step-up** (`src/api/core/step_up.rs`, the
-  reference is KyPost `FactorProof`). Permanent delete, bulk permanent delete, attachment delete
-  and personal purge answer `400 kyStepUp.challenge` until the client calls
+  reference is KyPost `FactorProof`). Permanent delete, bulk permanent delete, attachment delete,
+  personal purge and organization purge answer `400 kyStepUp.challenge` until the client calls
   `POST /api/accounts/step-up/start` (binding cookie, KyIdentity authorize URL with
   `prompt=login`, `max_age=0`, `acr_values=urn:kysignon:acr:mfa`), the user signs in again and
   the `oidc-signin` callback sees `acr=mfa`, `mfa` plus `otp`, push or WebAuthn in `amr`, no
@@ -89,7 +89,8 @@ Two processes share one PostgreSQL database:
   /api/ciphers/<id>/revisions/<rev>/restore` puts one back after a KyIdentity factor step-up (owner or
   writer of the item). The restore keeps what it replaces as a revision, so it can be undone, and the
   step-up is what stops a stolen session using restores to push the good copies out. Permanent delete, erasure and purge drop them, and a key
-  rotation or an org share does too, as older copies would no longer open. An attachment upload
+  rotation or an org share does too, in the same transaction as the write, since older copies would
+  no longer open. An attachment upload
   ticket (`POST /api/ciphers/<id>/attachment/<attachment>`) works once: a populated attachment
   answers `409`. Replacing one is a new attachment plus a step-up-gated delete of the old one.
 - Sends and emergency access are always off in multi-tenant mode (D17): startup refuses
