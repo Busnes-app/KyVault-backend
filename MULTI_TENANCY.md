@@ -157,14 +157,16 @@ master password. Every route below answers `404` in single-tenant mode.
   same device, within 60 seconds. A delivered handoff on an uninitialised account also grants
   the one first-key allowance.
 - `POST /api/tenancy/keyring/initialize` is the only path that writes the first account key
-  (allowance or step-up). Stock clients get `400` with "Finish setting up Krotri Vault in the
-  web vault or the Krotri Vault app." on set-password, keys and user-key-id.
+  (allowance or step-up). On an uninitialised account, stock clients get `403` with "Finish
+  setting up Krotri Vault in the web vault or the Krotri Vault app." on set-password, keys and
+  user-key-id (spec §2.3), and the row is unchanged.
 - `GET /api/tenancy/keyring`, `PUT`/`DELETE /api/tenancy/keyring/wrap` and
   `POST /api/tenancy/keyring/master-password` manage the wrap (table `user_keyrings`).
   Adding a master password, or initialising without the allowance, needs a fresh Krotri Account
   step-up. Without one they answer `400` with "Confirm it's you with Krotri Account to continue";
-  the web vault keys on that status and text. Both readable refusals are `400`, not `403`: Bitwarden
-  clients sign the user out on any authenticated `401`/`403`. Session and tenant refusals stay `403`.
+  the web vault keys on that status and text. That refusal is `400`, not `403`: Bitwarden clients
+  sign the user out on any authenticated `401`/`403`, and the web vault must stay signed in to
+  open the step-up. Session and tenant refusals stay `403`.
   The wrap cannot be removed unless a master password exists. Key rotation answers `409`
   while a wrap exists.
 - `POST /api/tenancy/keyring/step-up/start` opens a `prompt=login` popup. Its callback page

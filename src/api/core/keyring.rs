@@ -72,10 +72,11 @@ impl<'r> FromRequest<'r> for Hosted {
     }
 }
 
-/// Hosted: a stock client never writes the first key of an account (spec §2.3).
+/// Hosted: a stock client never writes the first key of an account. Spec §2.3 fixes `403`: the
+/// stock client signs out, and the only way on is the web vault or the Krotri Vault app.
 pub fn refuse_stock_first_key(hosted: bool, user: &User) -> EmptyResult {
     if hosted && user.is_uninitialised() {
-        err_code!(FINISH_SETUP, 400)
+        err_code!(FINISH_SETUP, 403)
     }
     Ok(())
 }
@@ -1201,7 +1202,7 @@ pub(crate) mod db_tests {
             let fresh = load(c, &uid);
             assert_eq!(
                 answer(refuse_stock_first_key(true, &fresh)),
-                Err((400, FINISH_SETUP.to_owned())),
+                Err((403, FINISH_SETUP.to_owned())),
                 "set-password, keys and user-key-id"
             );
             assert_eq!(code(refuse_stock_first_key(false, &fresh)), Ok(()), "single-tenant unchanged");
@@ -1256,21 +1257,17 @@ pub(crate) mod db_tests {
         }
     }
 
-    /// Spec test 13: real concurrency. Exactly one initializer writes; the loser gets 409.
+    /// Spec test 13 on SQLite and PostgreSQL: real threads. Exactly one initializer writes; the
+    /// loser gets 409. The stock writers race through the real routes in `routes` below.
     #[test]
     fn racing_initializers_write_once() {
         #[derive(Clone, Copy, PartialEq)]
         enum Racer {
             Allowance,
             StepUp,
-            StockKeys,
         }
         for db in TestDb::all() {
-            for (a, b) in [
-                (Racer::Allowance, Racer::Allowance),
-                (Racer::Allowance, Racer::StepUp),
-                (Racer::StepUp, Racer::StockKeys),
-            ] {
+            for (a, b) in [(Racer::Allowance, Racer::Allowance), (Racer::Allowance, Racer::StepUp)] {
                 let c = &mut db.open();
                 let tid = tenant(c, TENANT_STATUS_ACTIVE);
                 let (d1, d2) = (get_uuid(), get_uuid());
@@ -1283,30 +1280,11 @@ pub(crate) mod db_tests {
                     match racer {
                         Racer::Allowance => grant(&mut conn, &device, &uid, now),
                         Racer::StepUp => verified_step_up(&mut conn, &device, &uid, now),
-                        Racer::StockKeys => {}
                     }
                     let (barrier, uid) = (Arc::clone(&barrier), uid.clone());
                     threads.push(std::thread::spawn(move || {
                         barrier.wait();
-                        match racer {
-                            // `POST /accounts/keys`: refused while uninitialised, insert-only after.
-                            Racer::StockKeys => {
-                                let user = load(&mut conn, &uid);
-                                if refuse_stock_first_key(true, &user).is_err() {
-                                    return (tag, Err(400));
-                                }
-                                let n = insert_keypair_tx(&mut conn, &user.uuid, "stamp", "evil", "evil", now).unwrap();
-                                (
-                                    tag,
-                                    if n == 1 {
-                                        Ok(())
-                                    } else {
-                                        Err(400)
-                                    },
-                                )
-                            }
-                            _ => (tag, code(initialize_hosted_account(&mut conn, &device, &uid, &keys(tag), now))),
-                        }
+                        (tag, code(initialize_hosted_account(&mut conn, &device, &uid, &keys(tag), now)))
                     }));
                 }
                 let results: Vec<(u8, Result<(), u16>)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
@@ -1314,12 +1292,7 @@ pub(crate) mod db_tests {
                 assert_eq!(winners.len(), 1, "{results:?}");
                 let winner = winners[0];
                 let loser = results.iter().find(|r| r.0 != winner).unwrap().1;
-                if b == Racer::StockKeys {
-                    // Refused before initialize commits, or insert-only after it: never a write.
-                    assert!(winner == 1 && matches!(loser, Err(400)), "{results:?}");
-                } else {
-                    assert_eq!(loser, Err(409), "{results:?}");
-                }
+                assert_eq!(loser, Err(409), "{results:?}");
                 assert_eq!(load(c, &uid).public_key, Some(format!("pub-{winner}")));
                 assert_eq!(wrap_of(c, &uid), Some(envelope(winner)));
             }
@@ -1372,6 +1345,203 @@ pub(crate) mod db_tests {
             // Every other keyring route keeps ordinary `Headers`: export-only sessions are refused.
             assert_eq!(admit(c, Scope::Ordinary, &closing, &closing, true), Err(403));
             assert_eq!(admit(c, Scope::Export, &active, &active, false), Err(403));
+        }
+    }
+
+    /// Spec tests 8(a), 13 and 14 through the real Rocket routes, in a multi-tenant process on
+    /// PostgreSQL (multi-tenant mode refuses SQLite). Each `#[tokio::test]` reruns alone in its own
+    /// process, where CONFIG loads from the environment set below.
+    #[cfg(all(postgresql, any(feature = "hosted", feature = "kye2e")))]
+    mod routes {
+        use rocket::{
+            http::{ContentType, Header, Status},
+            local::asynchronous::{Client, LocalResponse},
+        };
+
+        use super::*;
+        use crate::{
+            api::{WS_ANONYMOUS_SUBSCRIPTIONS, WS_USERS, core_routes, multi_tenant_routes},
+            auth::{LoginJwtClaims, encode_jwt, init_test_keys},
+            db::{DbPool, models::Device},
+        };
+
+        const ROUNDS: u8 = 12;
+
+        /// `None` outside the own process, or locally without PostgreSQL (CI always sets it).
+        async fn hosted_client(test: &str) -> Option<(Client, TestDb)> {
+            let Ok(dsn) = std::env::var("KY_TEST_POSTGRES_DSN") else {
+                assert!(std::env::var_os("CI").is_none(), "CI must set KY_TEST_POSTGRES_DSN");
+                return None;
+            };
+            let data = std::env::temp_dir().join("kyvault-route-tests");
+            let data = data.display().to_string();
+            let authority = if cfg!(feature = "hosted") {
+                "https://id.krotri.app"
+            } else {
+                "https://kyidentity.test"
+            };
+            let env = [
+                ("TENANCY_MODE", "multi"),
+                ("KY_CELLS", CELL),
+                ("SSO_ENABLED", "true"),
+                ("SSO_ONLY", "true"),
+                ("SSO_CLIENT_ID", "kyvault-client"),
+                ("SSO_CLIENT_SECRET", "kyvault-secret"),
+                ("SSO_AUTHORITY", authority),
+                ("SIGNUPS_ALLOWED", "false"),
+                ("DATABASE_URL", dsn.as_str()),
+                ("DATA_FOLDER", data.as_str()),
+                ("ATTACHMENTS_FOLDER", "s3://kyvault-attachments"),
+                ("TENANCY_INTERNAL_API_SECRET", "3f9c2a7e5b1d4086c8e2f0a9b7d3c5e1a4f6b8d0c2e9f7a5b3d1c8e6f4a2b0d9"),
+                ("TENANCY_INTERNAL_LISTEN", "10.0.0.5:8081"),
+                ("EMAIL_CHANGE_ALLOWED", "false"),
+                ("DOMAIN", "https://vault.example.com"),
+                ("ICON_SERVICE", "duckduckgo"),
+                ("ALLOWED_CONNECT_SRC", "https://kyvault-attachments.s3.eu-central-1.amazonaws.com"),
+            ];
+            // Migrate here, under TestDb's lock: two processes migrating at once collide.
+            let db = TestDb::Postgresql(dsn.clone());
+            drop(db.open());
+            if !crate::util::in_own_process_env(&format!("api::core::keyring::db_tests::routes::{test}"), &env) {
+                return None;
+            }
+            std::fs::create_dir_all(&data).unwrap();
+            assert!(CONFIG.is_multi_tenant());
+            init_test_keys();
+            let rocket = rocket::build()
+                .mount("/api", multi_tenant_routes("/api", core_routes()))
+                .manage(DbPool::from_config().expect("pool"))
+                .manage(Arc::clone(&WS_USERS))
+                .manage(Arc::clone(&WS_ANONYMOUS_SUBSCRIPTIONS));
+            Some((Client::untracked(rocket).await.expect("rocket"), db))
+        }
+
+        fn bearer(c: &mut DbConnInner, device: &str, uid: &str) -> Header<'static> {
+            let user = load(c, uid);
+            let device: Device = devices::table.find((device, uid)).first(c).unwrap();
+            let claims = LoginJwtClaims::default(&device, &user, &crate::auth::AuthMethod::Sso, Some("web".into()));
+            Header::new("Authorization", format!("Bearer {}", encode_jwt(&claims)))
+        }
+
+        /// Every column a first-key write could touch.
+        type KeyRow = (Vec<u8>, String, Option<String>, Option<String>, Option<String>, String, Option<String>);
+
+        fn key_row(c: &mut DbConnInner, uid: &str) -> KeyRow {
+            let u = load(c, uid);
+            (
+                u.password_hash,
+                u.akey,
+                u.public_key,
+                u.private_key,
+                u.key_id.map(|k| k.to_string()),
+                u.security_stamp,
+                wrap_of(c, uid),
+            )
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Call {
+            Initialize(u8),
+            SetPassword,
+            Keys,
+            UserKeyId,
+        }
+
+        async fn call(client: &Client, auth: Header<'static>, what: Call) -> (Status, String) {
+            let (uri, body) = match what {
+                Call::Initialize(tag) => (
+                    "/api/tenancy/keyring/initialize",
+                    json!({
+                        "keyringUserKey": envelope(tag),
+                        "keyVersion": 1,
+                        "publicKey": data_encoding::BASE64.encode(&[tag; 32]),
+                        "encryptedPrivateKey": format!("priv-{tag}"),
+                    }),
+                ),
+                Call::SetPassword => (
+                    "/api/accounts/set-password",
+                    json!({
+                        "kdf": 0, "kdfIterations": 600_000,
+                        "key": "2.attacker|akey", "masterPasswordHash": "attacker-hash",
+                        "keys": { "encryptedPrivateKey": "evil-priv", "publicKey": "ZXZpbA==" },
+                    }),
+                ),
+                Call::Keys => {
+                    ("/api/accounts/keys", json!({ "encryptedPrivateKey": "evil-priv", "publicKey": "ZXZpbA==" }))
+                }
+                Call::UserKeyId => ("/api/accounts/key-management/user-key-id", json!({ "userKeyId": "evil-key-id" })),
+            };
+            let res: LocalResponse<'_> =
+                client.post(uri).header(ContentType::JSON).header(auth).body(body.to_string()).dispatch().await;
+            let status = res.status();
+            (status, res.into_string().await.unwrap_or_default())
+        }
+
+        /// Spec test 8(a) and 14: on an uninitialised hosted account each stock first-key route
+        /// answers `403` with the §2.3 message and changes nothing; the web first open then works.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn stock_first_key_routes_answer_403_and_write_nothing() {
+            let Some((client, db)) = hosted_client("stock_first_key_routes_answer_403_and_write_nothing").await else {
+                return;
+            };
+            let c = &mut db.open();
+            let tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let (web, stock) = (get_uuid(), get_uuid());
+            let uid = user(c, &tid, &[&web, &stock]);
+            let before = key_row(c, &uid);
+            for what in [Call::SetPassword, Call::Keys, Call::UserKeyId] {
+                let (status, body) = call(&client, bearer(c, &stock, &uid), what).await;
+                assert_eq!(status, Status::Forbidden, "{what:?}: {body}");
+                assert!(body.contains(FINISH_SETUP), "{what:?}: {body}");
+                assert_eq!(key_row(c, &uid), before, "{what:?} wrote to the row");
+            }
+
+            grant(c, &web, &uid, Utc::now().naive_utc());
+            let (status, body) = call(&client, bearer(c, &web, &uid), Call::Initialize(1)).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            // Keyring-only: set-password and keys are still refused, and write nothing.
+            let after = key_row(c, &uid);
+            for what in [Call::SetPassword, Call::Keys] {
+                let (status, body) = call(&client, bearer(c, &stock, &uid), what).await;
+                assert_eq!(status, Status::BadRequest, "{what:?}: {body}");
+                assert_eq!(key_row(c, &uid), after, "{what:?} wrote to the row");
+            }
+        }
+
+        /// Spec test 13 through the routes: `initialize` races a second `initialize`, `set-password`
+        /// and `keys` from another device. Only one `initialize` ever writes.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn racing_routes_write_once() {
+            let Some((client, db)) = hosted_client("racing_routes_write_once").await else {
+                return;
+            };
+            let c = &mut db.open();
+            for rival in [Call::Initialize(2), Call::SetPassword, Call::Keys] {
+                for _ in 0..ROUNDS {
+                    let tid = tenant(c, TENANT_STATUS_ACTIVE);
+                    let (d1, d2) = (get_uuid(), get_uuid());
+                    let uid = user(c, &tid, &[&d1, &d2]);
+                    let now = Utc::now().naive_utc();
+                    grant(c, &d1, &uid, now);
+                    if let Call::Initialize(_) = rival {
+                        grant(c, &d2, &uid, now);
+                    }
+                    let (a1, a2) = (bearer(c, &d1, &uid), bearer(c, &d2, &uid));
+                    let (r1, r2) = tokio::join!(call(&client, a1, Call::Initialize(1)), call(&client, a2, rival));
+                    let row = key_row(c, &uid);
+                    let winner = match (r1.0, r2.0) {
+                        (Status::Ok, Status::Conflict) => 1,
+                        (Status::Conflict, Status::Ok) if rival == Call::Initialize(2) => 2,
+                        (Status::Ok, Status::Forbidden | Status::BadRequest) if rival != Call::Initialize(2) => 1,
+                        _ => panic!("{rival:?}: initialize {r1:?}, rival {r2:?}, row {row:?}"),
+                    };
+                    let (hash, akey, public_key, private_key, key_id, stamp, wrap) = row;
+                    assert_eq!(public_key, Some(data_encoding::BASE64.encode(&[winner; 32])), "{rival:?}");
+                    assert_eq!(private_key, Some(format!("priv-{winner}")), "{rival:?}");
+                    assert_eq!(wrap, Some(envelope(winner)), "{rival:?}");
+                    assert!(hash.is_empty() && akey.is_empty() && key_id.is_none() && stamp == "stamp", "{rival:?}");
+                }
+            }
         }
     }
 }

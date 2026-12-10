@@ -1040,12 +1040,19 @@ mod tests {
 /// CONFIG first; returns true inside that process. For the "CONFIG stays uninitialised" guards.
 #[cfg(test)]
 pub fn in_own_process(test: &str) -> bool {
+    in_own_process_env(test, &[])
+}
+
+/// `in_own_process`, with `vars` set in the child's environment before CONFIG can load.
+#[cfg(test)]
+pub fn in_own_process_env(test: &str, vars: &[(&str, &str)]) -> bool {
     if env::var_os("KY_TEST_OWN_PROCESS").is_some() {
         return true;
     }
     let out = std::process::Command::new(env::current_exe().unwrap())
         .args([test, "--exact", "--test-threads=1"])
         .env("KY_TEST_OWN_PROCESS", "1")
+        .envs(vars.iter().copied())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
