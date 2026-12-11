@@ -1541,8 +1541,12 @@ async fn share_cipher(
         UpdateType::None,
     )
     .await?;
-    cipher.save_shared(&follow_up.rotated, &shared_to_collections, conn).await?;
     let transfer_cipher = follow_up.transfer_cipher;
+    if transfer_cipher {
+        cipher.save_shared(&follow_up.rotated, &shared_to_collections, conn).await?;
+    } else {
+        cipher.save_linked(&follow_up.rotated, &shared_to_collections, conn).await?;
+    }
     // UpdateType::None: the notification below goes out once, with the collections linked.
     finish_cipher_save(&cipher, follow_up, headers, None, false, conn, nt, UpdateType::None).await?;
     notify_cipher_saved(&cipher, ut, transfer_cipher, Some(shared_to_collections), headers, conn, nt).await;
