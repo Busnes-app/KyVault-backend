@@ -12,6 +12,14 @@ use crate::{
     },
 };
 
+/// A row that cannot be updated is logged and left in the old format (still readable); it must not stop startup.
+fn done(what: &str, id: &str, result: QueryResult<usize>) -> usize {
+    result.unwrap_or_else(|e| {
+        error!("Could not upgrade {what} of row {id}: {e}");
+        0
+    })
+}
+
 pub fn upgrade_tx(conn: &mut DbConnInner) -> QueryResult<usize> {
     let mut n = 0;
 
@@ -20,14 +28,15 @@ pub fn upgrade_tx(conn: &mut DbConnInner) -> QueryResult<usize> {
         .select((devices::uuid, devices::user_uuid, devices::refresh_token))
         .load(conn)?;
     for (uuid, user, old) in rows {
-        n += diesel::update(
+        let r = diesel::update(
             devices::table
-                .filter(devices::uuid.eq(uuid))
+                .filter(devices::uuid.eq(&uuid))
                 .filter(devices::user_uuid.eq(user))
                 .filter(devices::refresh_token.eq(&old)),
         )
         .set(devices::refresh_token.eq(crypto::hash_token(&old)))
-        .execute(conn)?;
+        .execute(conn);
+        n += done("devices.refresh_token", &uuid, r);
     }
 
     let rows: Vec<(String, String)> = twofactor::table
@@ -36,9 +45,10 @@ pub fn upgrade_tx(conn: &mut DbConnInner) -> QueryResult<usize> {
         .load(conn)?;
     for (uuid, old) in rows {
         let sealed = crypto::seal("twofactor", "data", &uuid, &old);
-        n += diesel::update(twofactor::table.filter(twofactor::uuid.eq(&uuid)).filter(twofactor::data.eq(&old)))
+        let r = diesel::update(twofactor::table.filter(twofactor::uuid.eq(&uuid)).filter(twofactor::data.eq(&old)))
             .set(twofactor::data.eq(sealed))
-            .execute(conn)?;
+            .execute(conn);
+        n += done("twofactor.data", &uuid, r);
     }
 
     let rows: Vec<(String, Option<String>, Option<String>)> = users::table
@@ -47,14 +57,16 @@ pub fn upgrade_tx(conn: &mut DbConnInner) -> QueryResult<usize> {
         .load(conn)?;
     for (uuid, recover, api_key) in rows {
         if let Some(old) = recover.filter(|v| !crypto::is_sealed(v)) {
-            n += diesel::update(users::table.filter(users::uuid.eq(&uuid)).filter(users::totp_recover.eq(&old)))
+            let r = diesel::update(users::table.filter(users::uuid.eq(&uuid)).filter(users::totp_recover.eq(&old)))
                 .set(users::totp_recover.eq(crypto::seal("users", "totp_recover", &uuid, &old)))
-                .execute(conn)?;
+                .execute(conn);
+            n += done("users.totp_recover", &uuid, r);
         }
         if let Some(old) = api_key.filter(|v| !crypto::is_sealed(v)) {
-            n += diesel::update(users::table.filter(users::uuid.eq(&uuid)).filter(users::api_key.eq(&old)))
+            let r = diesel::update(users::table.filter(users::uuid.eq(&uuid)).filter(users::api_key.eq(&old)))
                 .set(users::api_key.eq(crypto::seal("users", "api_key", &uuid, &old)))
-                .execute(conn)?;
+                .execute(conn);
+            n += done("users.api_key", &uuid, r);
         }
     }
 
@@ -63,13 +75,14 @@ pub fn upgrade_tx(conn: &mut DbConnInner) -> QueryResult<usize> {
         .select((organization_api_key::uuid, organization_api_key::api_key))
         .load(conn)?;
     for (uuid, old) in rows {
-        n += diesel::update(
+        let r = diesel::update(
             organization_api_key::table
                 .filter(organization_api_key::uuid.eq(&uuid))
                 .filter(organization_api_key::api_key.eq(&old)),
         )
         .set(organization_api_key::api_key.eq(crypto::seal("organization_api_key", "api_key", &uuid, &old)))
-        .execute(conn)?;
+        .execute(conn);
+        n += done("organization_api_key.api_key", &uuid, r);
     }
     Ok(n)
 }

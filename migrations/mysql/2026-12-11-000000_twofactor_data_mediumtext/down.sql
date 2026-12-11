@@ -1,0 +1,1 @@
+ALTER TABLE twofactor MODIFY data TEXT NOT NULL;

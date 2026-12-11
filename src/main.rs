@@ -103,7 +103,10 @@ async fn main() -> Result<(), Error> {
     schedule_jobs(pool.clone());
     db::models::TwoFactor::migrate_u2f_to_webauthn(&pool.get().await.unwrap()).await.unwrap();
     db::models::TwoFactor::migrate_credential_to_passkey(&pool.get().await.unwrap()).await.unwrap();
-    db::models::upgrade_legacy_secrets(&pool.get().await.unwrap()).await.unwrap();
+    // Old-format rows stay readable, so a failure here is logged and does not stop startup
+    if let Err(e) = db::models::upgrade_legacy_secrets(&pool.get().await.unwrap()).await {
+        error!("Could not upgrade stored secrets: {e:?}");
+    }
 
     let extra_debug = matches!(level, log::LevelFilter::Trace | log::LevelFilter::Debug);
     launch_rocket(pool, extra_debug).await // Blocks until program termination.
