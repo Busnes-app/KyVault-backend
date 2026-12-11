@@ -819,6 +819,58 @@ func TestLiveHostedJourney(t *testing.T) {
 			e.num(t, "SELECT file_size FROM attachments WHERE id = $1", stored) != 64 {
 			t.Fatalf("a refused overwrite changed the attachment: %d -> %d bytes", len(before.body), len(after.body))
 		}
+		// Normal cipher updates cannot change an existing attachment's key or file name;
+		// resending identical metadata or omitting attachments2 still succeeds.
+		var storedKey, storedName string
+		must(t, e.db.QueryRow(context.Background(),
+			"SELECT akey, file_name FROM attachments WHERE id = $1", stored).Scan(&storedKey, &storedName))
+		putWithAtt := func(method string, name string, notes string, att2 map[string]any) resp {
+			payload := map[string]any{
+				"type":         2,
+				"name":         encString(alice.userKey, []byte(name)),
+				"notes":        encString(alice.userKey, []byte(notes)),
+				"secureNote":   map[string]int{"type": 0},
+				"encryptedFor": alice.uuid,
+			}
+			if att2 != nil {
+				payload["attachments2"] = att2
+			}
+			body, _ := json.Marshal(payload)
+			return call(t, method, r1+"/api/ciphers/"+four, bearer(tok), body)
+		}
+		checkStoredMeta := func(contextMsg string) {
+			var gotKey, gotName string
+			must(t, e.db.QueryRow(context.Background(),
+				"SELECT akey, file_name FROM attachments WHERE id = $1", stored).Scan(&gotKey, &gotName))
+			if gotKey != storedKey || gotName != storedName {
+				t.Fatalf("%s: attachment metadata changed: key %q->%q name %q->%q",
+					contextMsg, storedKey, gotKey, storedName, gotName)
+			}
+		}
+		if r := putWithAtt("PUT", "poisoned key", "bad", map[string]any{
+			stored: map[string]string{"fileName": storedName, "key": "2.bogus|key|mac"},
+		}); r.code != 400 {
+			t.Fatalf("PUT changing attachment key: want 400, got %d %s", r.code, r.body)
+		}
+		checkStoredMeta("after refused PUT key overwrite")
+		if r := putWithAtt("POST", "poisoned name", "bad", map[string]any{
+			stored: map[string]string{"fileName": "2.bogus|name|mac", "key": storedKey},
+		}); r.code != 400 {
+			t.Fatalf("POST changing attachment fileName: want 400, got %d %s", r.code, r.body)
+		}
+		checkStoredMeta("after refused POST fileName overwrite")
+		// Resending the exact stored metadata succeeds without modifying the attachment row.
+		if r := putWithAtt("PUT", "attachment holder", "unchanged metadata edit", map[string]any{
+			stored: map[string]string{"fileName": storedName, "key": storedKey},
+		}); r.code != 200 {
+			t.Fatalf("normal edit resending identical attachment metadata: %d %s", r.code, r.body)
+		}
+		checkStoredMeta("after identical metadata edit")
+		// Normal edit omitting attachments2 (as the web client does) also succeeds.
+		if r := putWithAtt("PUT", "attachment holder", "omitted attachments2 edit", nil); r.code != 200 {
+			t.Fatalf("normal edit omitting attachments2: %d %s", r.code, r.body)
+		}
+		checkStoredMeta("after omitted attachments2 edit")
 		attGone := func() bool { return e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", stored) == 0 }
 		refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+stored, bearer(tok), nil))
 		ch = refusedChallenge(t, call(t, "POST", r1+"/api/ciphers/"+four+"/attachment/"+stored+"/delete", bearer(tok), nil))

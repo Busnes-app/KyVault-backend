@@ -450,7 +450,17 @@ pub async fn update_cipher_from_data(
     nt: &Notify<'_>,
     ut: UpdateType,
 ) -> EmptyResult {
-    let follow_up = apply_cipher_data(cipher, data, headers, shared_to_collections.as_ref(), &[], conn, ut).await?;
+    let follow_up = apply_cipher_data(
+        cipher,
+        data,
+        headers,
+        shared_to_collections.as_ref(),
+        &[],
+        AttachmentUpdates::RejectChanges,
+        conn,
+        ut,
+    )
+    .await?;
     cipher.save_with_attachments(&follow_up.rotated, conn).await?;
     finish_cipher_save(cipher, follow_up, headers, shared_to_collections, false, conn, nt, ut).await
 }
@@ -464,9 +474,36 @@ pub async fn update_cipher_rotated(
     nt: &Notify<'_>,
 ) -> EmptyResult {
     let ut = UpdateType::None;
-    let follow_up = apply_cipher_data(cipher, data, headers, None, &[], conn, ut).await?;
+    let follow_up =
+        apply_cipher_data(cipher, data, headers, None, &[], AttachmentUpdates::AllowRotation, conn, ut).await?;
     cipher.save_rotated(&follow_up.rotated, conn).await?;
     finish_cipher_save(cipher, follow_up, headers, None, false, conn, nt, ut).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachmentUpdates {
+    /// Normal cipher updates on hosted refuse changes to existing attachment keys or file names.
+    RejectChanges,
+    /// Authenticated key rotation may update attachment keys and file names with the cipher.
+    AllowRotation,
+}
+
+/// Hosted (`TENANCY_MODE=multi`) forbids normal cipher updates from changing an existing
+/// attachment's key or file name: revisions keep no attachment metadata, so changing the key
+/// would leave stored attachment bytes unreadable. Identical values are accepted as no-ops;
+/// authenticated key rotation passes `AllowRotation`.
+fn check_hosted_attachment_update(
+    saved: &Attachment,
+    incoming: &Attachments2Data,
+    mode: AttachmentUpdates,
+) -> ApiResult<bool> {
+    if mode == AttachmentUpdates::AllowRotation {
+        return Ok(true);
+    }
+    if saved.akey.as_deref() == Some(incoming.key.as_str()) && saved.file_name == incoming.file_name {
+        return Ok(false);
+    }
+    err!("Attachment keys and names can only be changed during key rotation")
 }
 
 /// What is left to do for a cipher once `apply_cipher_data` has filled it and its row is saved.
@@ -479,12 +516,14 @@ struct CipherFollowUp {
 }
 
 /// Validates `data` and applies it to `cipher` without writing the cipher row.
+#[allow(clippy::too_many_arguments)]
 async fn apply_cipher_data(
     cipher: &mut Cipher,
     data: CipherData,
     headers: &Headers,
     shared_to_collections: Option<&Vec<CollectionId>>,
     pending_folders: &[Folder],
+    attachment_updates: AttachmentUpdates,
     conn: &DbConn,
     ut: UpdateType,
 ) -> ApiResult<CipherFollowUp> {
@@ -605,10 +644,24 @@ async fn apply_cipher_data(
             };
 
             if saved_att.cipher_uuid != cipher.uuid {
-                // Warn and break here since cloning ciphers provides attachment data but will not be cloned.
-                // If we error out here it will break the whole cloning and causes empty ciphers to appear.
+                // Warn and skip here since cloning ciphers provides attachment data that will not be cloned.
+                // In multi-tenant mode, continue so every attachment owned by this cipher is still checked.
                 warn!("Attachment is not owned by the cipher");
+                if CONFIG.is_multi_tenant() {
+                    continue;
+                }
                 break;
+            }
+
+            if CONFIG.is_multi_tenant() {
+                crate::tenancy::ensure_same_tenant(
+                    headers.user.tenant_id.as_deref(),
+                    saved_att.tenant_id.as_deref(),
+                    "cipher_attachments",
+                )?;
+                if !check_hosted_attachment_update(&saved_att, &attachment, attachment_updates)? {
+                    continue;
+                }
             }
 
             saved_att.akey = Some(attachment.key);
@@ -681,6 +734,7 @@ pub async fn import_ciphers_hosted(
             headers,
             shared_to_collections.as_ref(),
             &pending_folders,
+            AttachmentUpdates::RejectChanges,
             conn,
             UpdateType::None,
         )
@@ -1476,9 +1530,17 @@ async fn share_cipher(
     if ut != UpdateType::None {
         check_not_stale(&cipher, &data.cipher)?;
     }
-    let follow_up =
-        apply_cipher_data(&mut cipher, data.cipher, headers, Some(&shared_to_collections), &[], conn, UpdateType::None)
-            .await?;
+    let follow_up = apply_cipher_data(
+        &mut cipher,
+        data.cipher,
+        headers,
+        Some(&shared_to_collections),
+        &[],
+        AttachmentUpdates::RejectChanges,
+        conn,
+        UpdateType::None,
+    )
+    .await?;
     cipher.save_shared(&follow_up.rotated, &shared_to_collections, conn).await?;
     let transfer_cipher = follow_up.transfer_cipher;
     // UpdateType::None: the notification below goes out once, with the collections linked.
@@ -2868,5 +2930,62 @@ impl CipherSyncData {
             user_collections_groups,
             user_group_full_access_for_organizations,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_attachment(key: Option<&str>) -> Attachment {
+        Attachment::new(
+            AttachmentId("att-1".to_owned()),
+            CipherId::from("cipher-1".to_owned()),
+            "2.enc-name".to_owned(),
+            64,
+            key.map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn hosted_attachment_update_refuses_changes_outside_rotation() {
+        let saved = sample_attachment(Some("2.enc-key"));
+        let identical = Attachments2Data {
+            file_name: "2.enc-name".to_owned(),
+            key: "2.enc-key".to_owned(),
+        };
+        assert!(
+            !check_hosted_attachment_update(&saved, &identical, AttachmentUpdates::RejectChanges).unwrap(),
+            "unchanged attachment metadata must be accepted as a no-op",
+        );
+
+        let new_key = Attachments2Data {
+            file_name: "2.enc-name".to_owned(),
+            key: "2.other-key".to_owned(),
+        };
+        assert!(
+            check_hosted_attachment_update(&saved, &new_key, AttachmentUpdates::RejectChanges).is_err(),
+            "normal cipher update must refuse changing an attachment key",
+        );
+
+        let new_name = Attachments2Data {
+            file_name: "2.other-name".to_owned(),
+            key: "2.enc-key".to_owned(),
+        };
+        assert!(
+            check_hosted_attachment_update(&saved, &new_name, AttachmentUpdates::RejectChanges).is_err(),
+            "normal cipher update must refuse changing an attachment file name",
+        );
+
+        let legacy = sample_attachment(None);
+        assert!(
+            check_hosted_attachment_update(&legacy, &identical, AttachmentUpdates::RejectChanges).is_err(),
+            "normal cipher update must refuse overwriting a missing attachment key",
+        );
+
+        assert!(
+            check_hosted_attachment_update(&saved, &new_key, AttachmentUpdates::AllowRotation).unwrap(),
+            "authenticated key rotation may update attachment keys and names",
+        );
     }
 }
