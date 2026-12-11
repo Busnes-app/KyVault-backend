@@ -10,12 +10,11 @@ use crate::{
     auth,
     auth::{
         AuthMethod, AuthTokens, BW_EXPIRATION, DEFAULT_REFRESH_VALIDITY, HOSTED_ACCESS_MAX_VALIDITY,
-        HOSTED_NATIVE_REFRESH_ABSOLUTE, HOSTED_NATIVE_REFRESH_IDLE, HOSTED_WEB_REFRESH_ABSOLUTE,
-        HOSTED_WEB_REFRESH_IDLE, TokenWrapper,
+        HOSTED_REFRESH_ABSOLUTE, HOSTED_REFRESH_IDLE, TokenWrapper,
     },
     db::{
         DbConn,
-        models::{Device, DeviceType, OIDCAuthenticatedUser, SsoAuth, SsoUser, User},
+        models::{Device, OIDCAuthenticatedUser, SsoAuth, SsoUser, User},
     },
     sso_client::Client,
 };
@@ -357,56 +356,25 @@ pub async fn exchange_code(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HostedSessionPolicy {
     abs_exp: i64,
-    native: bool,
 }
 
 impl HostedSessionPolicy {
-    fn new(now: DateTime<Utc>, native: bool) -> Self {
-        let abs_cap = if native {
-            *HOSTED_NATIVE_REFRESH_ABSOLUTE
-        } else {
-            *HOSTED_WEB_REFRESH_ABSOLUTE
-        };
+    /// Without server-verifiable client/device attestation, every hosted SSO client (including
+    /// desktop and mobile) receives the 8 h idle / 24 h absolute ceiling.
+    fn new(now: DateTime<Utc>) -> Self {
         Self {
-            abs_exp: (now + abs_cap).timestamp(),
-            native,
+            abs_exp: (now + *HOSTED_REFRESH_ABSOLUTE).timestamp(),
         }
     }
 
     fn idle_cap(self) -> TimeDelta {
-        if self.native {
-            *HOSTED_NATIVE_REFRESH_IDLE
-        } else {
-            *HOSTED_WEB_REFRESH_IDLE
-        }
+        let _ = self;
+        *HOSTED_REFRESH_IDLE
     }
 
     fn abs_cap(self) -> TimeDelta {
-        if self.native {
-            *HOSTED_NATIVE_REFRESH_ABSOLUTE
-        } else {
-            *HOSTED_WEB_REFRESH_ABSOLUTE
-        }
-    }
-}
-
-/// Only mobile and desktop native apps using a non-web callback get the native ceiling (14 d idle / 30 d abs).
-/// Browser, extension, CLI, unknown, or mismatched clients stay on the web ceiling (8 h idle / 24 h abs).
-fn is_native_sso_session(device: &Device, client_id: Option<&str>, redirect_uri: &str, domain: &str) -> bool {
-    let web_redirect = format!("{domain}/sso-connector.html");
-    if redirect_uri == web_redirect {
-        return false;
-    }
-    match client_id {
-        Some("mobile") => matches!(
-            DeviceType::from_i32(device.atype),
-            DeviceType::Android | DeviceType::Ios | DeviceType::AndroidAmazon
-        ),
-        Some("desktop") => matches!(
-            DeviceType::from_i32(device.atype),
-            DeviceType::WindowsDesktop | DeviceType::MacOsDesktop | DeviceType::LinuxDesktop | DeviceType::Uwp
-        ),
-        _ => false,
+        let _ = self;
+        *HOSTED_REFRESH_ABSOLUTE
     }
 }
 
@@ -548,51 +516,48 @@ fn build_sso_auth_tokens(device: &Device, user: &User, input: SsoTokenInput) -> 
         refresh_token
     };
 
-    let (rt_nbf, rt_exp, rt_abs_exp, rt_native, token, access_abs_cap) =
-        if let Some((rt, idp_rt_claims)) = refresh_token {
-            let policy = if multi_tenant {
-                let Some(policy) = hosted_policy else {
-                    err!("Hosted refresh token missing session ceiling policy");
-                };
-                Some(policy)
-            } else {
-                None
+    let (rt_nbf, rt_exp, rt_abs_exp, token, access_abs_cap) = if let Some((rt, idp_rt_claims)) = refresh_token {
+        let policy = if multi_tenant {
+            let Some(policy) = hosted_policy else {
+                err!("Hosted refresh token missing session ceiling policy");
             };
-            let (nbf, exp, abs_exp) = compute_refresh_window(idp_rt_claims.as_ref(), now, policy)?;
-            let native_flag = policy.and_then(|p| p.native.then_some(true));
-            if idp_rt_claims.is_some() {
-                debug!("Refresh_payload: {idp_rt_claims:?}");
-            } else {
-                debug!("Non jwt refresh_token (expiration set to {exp})");
-            }
-            (nbf, exp, abs_exp, native_flag, TokenWrapper::Refresh(rt), abs_exp)
+            Some(policy)
         } else {
-            debug!("No refresh_token present");
-            let access_cap = hosted_policy.map(|p| p.abs_exp);
-            let (acc_nbf, acc_exp) = clamp_access_window(access_nbf, access_exp, now, multi_tenant, access_cap)?;
-            let abs_exp = multi_tenant.then_some(acc_exp);
-            let mut access_claims =
-                auth::LoginJwtClaims::new(device, user, acc_nbf, acc_exp, AuthMethod::Sso.scope_vec(), client_id, now);
-            if multi_tenant && export_only {
-                access_claims.export_only = Some(true);
-            }
-            let refresh_claims = auth::RefreshJwtClaims {
-                nbf: access_claims.nbf,
-                exp: access_claims.exp,
-                iss: auth::JWT_LOGIN_ISSUER.to_string(),
-                sub: AuthMethod::Sso,
-                device_token: device.refresh_token.clone(),
-                token: Some(TokenWrapper::Access(access_token)),
-                tid: access_claims.tid.clone(),
-                export_only: access_claims.export_only,
-                abs_exp,
-                native_session: None,
-            };
-            return Ok(AuthTokens {
-                refresh_claims,
-                access_claims,
-            });
+            None
         };
+        let (nbf, exp, abs_exp) = compute_refresh_window(idp_rt_claims.as_ref(), now, policy)?;
+        if idp_rt_claims.is_some() {
+            debug!("Refresh_payload: {idp_rt_claims:?}");
+        } else {
+            debug!("Non jwt refresh_token (expiration set to {exp})");
+        }
+        (nbf, exp, abs_exp, TokenWrapper::Refresh(rt), abs_exp)
+    } else {
+        debug!("No refresh_token present");
+        let access_cap = hosted_policy.map(|p| p.abs_exp);
+        let (acc_nbf, acc_exp) = clamp_access_window(access_nbf, access_exp, now, multi_tenant, access_cap)?;
+        let abs_exp = multi_tenant.then_some(acc_exp);
+        let mut access_claims =
+            auth::LoginJwtClaims::new(device, user, acc_nbf, acc_exp, AuthMethod::Sso.scope_vec(), client_id, now);
+        if multi_tenant && export_only {
+            access_claims.export_only = Some(true);
+        }
+        let refresh_claims = auth::RefreshJwtClaims {
+            nbf: access_claims.nbf,
+            exp: access_claims.exp,
+            iss: auth::JWT_LOGIN_ISSUER.to_string(),
+            sub: AuthMethod::Sso,
+            device_token: device.refresh_token.clone(),
+            token: Some(TokenWrapper::Access(access_token)),
+            tid: access_claims.tid.clone(),
+            export_only: access_claims.export_only,
+            abs_exp,
+        };
+        return Ok(AuthTokens {
+            refresh_claims,
+            access_claims,
+        });
+    };
 
     let (acc_nbf, acc_exp) = clamp_access_window(access_nbf, access_exp, now, multi_tenant, access_abs_cap)?;
     let mut access_claims =
@@ -611,7 +576,6 @@ fn build_sso_auth_tokens(device: &Device, user: &User, input: SsoTokenInput) -> 
         tid: access_claims.tid.clone(),
         export_only: access_claims.export_only,
         abs_exp: rt_abs_exp,
-        native_session: rt_native,
     };
 
     Ok(AuthTokens {
@@ -630,7 +594,6 @@ pub async fn redeem(
     auth_user: OIDCAuthenticatedUser,
     conn: &DbConn,
 ) -> ApiResult<AuthTokens> {
-    let redirect_uri = sso_auth.redirect_uri.clone();
     sso_auth.delete(conn).await?;
 
     if sso_user.is_none() {
@@ -649,12 +612,7 @@ pub async fn redeem(
 
     let now = Utc::now();
     let (access_nbf, access_exp) = decode_access_window(&auth_user.access_token, auth_user.expires_in, now)?;
-    let hosted_policy = if multi_tenant && !auth_user.export_only {
-        let native = is_native_sso_session(device, client_id.as_deref(), &redirect_uri, &CONFIG.domain());
-        Some(HostedSessionPolicy::new(now, native))
-    } else {
-        None
-    };
+    let hosted_policy = (multi_tenant && !auth_user.export_only).then(|| HostedSessionPolicy::new(now));
     let refresh_token = auth_user.refresh_token.map(|rt| {
         let claims = decode_token_claims("refresh_token", &rt).ok();
         (rt, claims)
@@ -730,11 +688,8 @@ pub async fn exchange_refresh_token(
     let now = Utc::now();
     let hosted_policy = if multi_tenant {
         let abs_exp = validate_hosted_refresh_claims(&refresh_claims, now.timestamp())?;
-        // Require both the original signed session class and the stored device type to be native.
-        let native = refresh_claims.native_session.unwrap_or(false) && device.is_native_device();
         let policy = HostedSessionPolicy {
             abs_exp,
-            native,
         };
         let clamped_abs = policy.abs_exp.min((now + policy.abs_cap()).timestamp());
         if clamped_abs <= now.timestamp() {
@@ -742,7 +697,6 @@ pub async fn exchange_refresh_token(
         }
         Some(HostedSessionPolicy {
             abs_exp: clamped_abs,
-            native,
         })
     } else {
         None
@@ -805,12 +759,12 @@ mod tests {
 
     use super::{
         BasicTokenClaims, HostedSessionPolicy, OIDCIdentifier, SsoTokenInput, build_sso_auth_tokens,
-        is_native_sso_session, refresh_hosted_access_only_window, validate_hosted_refresh_claims,
+        refresh_hosted_access_only_window, validate_hosted_refresh_claims,
     };
     use crate::{
         auth::{
-            AuthMethod, DEFAULT_REFRESH_VALIDITY, HOSTED_ACCESS_MAX_VALIDITY, HOSTED_NATIVE_REFRESH_ABSOLUTE,
-            HOSTED_NATIVE_REFRESH_IDLE, HOSTED_WEB_REFRESH_ABSOLUTE, HOSTED_WEB_REFRESH_IDLE, TokenWrapper,
+            AuthMethod, DEFAULT_REFRESH_VALIDITY, HOSTED_ACCESS_MAX_VALIDITY, HOSTED_REFRESH_ABSOLUTE,
+            HOSTED_REFRESH_IDLE, TokenWrapper,
         },
         db::models::{Device, DeviceId, DeviceType, User},
     };
@@ -840,7 +794,7 @@ mod tests {
         let user = test_user(Some("org-1"));
         let device = test_device(&user, DeviceType::FirefoxBrowser);
         let t0 = t(0);
-        let policy = HostedSessionPolicy::new(t0, false);
+        let policy = HostedSessionPolicy::new(t0);
 
         // Initial sign-in with opaque KyIdentity refresh token + oversized 2 h access token.
         let initial = build_sso_auth_tokens(
@@ -861,13 +815,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(initial.access_claims.exp, (t0 + *HOSTED_ACCESS_MAX_VALIDITY).timestamp());
-        assert_eq!(initial.refresh_claims.exp, (t0 + *HOSTED_WEB_REFRESH_IDLE).timestamp());
-        assert_eq!(initial.refresh_claims.abs_exp, Some((t0 + *HOSTED_WEB_REFRESH_ABSOLUTE).timestamp()));
-        assert_eq!(initial.refresh_claims.native_session, None);
+        assert_eq!(initial.refresh_claims.exp, (t0 + *HOSTED_REFRESH_IDLE).timestamp());
+        assert_eq!(initial.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
         assert!(matches!(initial.refresh_claims.token, Some(TokenWrapper::Refresh(ref s)) if s == "rt-opaque-1"));
 
         // Idle expiry exact boundary: valid 1 s before 8 h, refused at exactly 8 h.
-        let idle_boundary = (t0 + *HOSTED_WEB_REFRESH_IDLE).timestamp();
+        let idle_boundary = (t0 + *HOSTED_REFRESH_IDLE).timestamp();
         assert!(validate_hosted_refresh_claims(&initial.refresh_claims, idle_boundary - 1).is_ok());
         assert!(validate_hosted_refresh_claims(&initial.refresh_claims, idle_boundary).is_err());
 
@@ -888,13 +841,12 @@ mod tests {
                 export_only: false,
                 hosted_policy: Some(HostedSessionPolicy {
                     abs_exp: abs,
-                    native: false,
                 }),
             },
         )
         .unwrap();
-        assert_eq!(after_t5.refresh_claims.exp, (t5 + *HOSTED_WEB_REFRESH_IDLE).timestamp());
-        assert_eq!(after_t5.refresh_claims.abs_exp, Some((t0 + *HOSTED_WEB_REFRESH_ABSOLUTE).timestamp()));
+        assert_eq!(after_t5.refresh_claims.exp, (t5 + *HOSTED_REFRESH_IDLE).timestamp());
+        assert_eq!(after_t5.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
 
         // Active refresh at t = 12 h slides idle to t = 20 h, then refresh at t = 19 h clamps to abs_exp (24 h).
         let t12 = t(12 * 3600);
@@ -913,12 +865,11 @@ mod tests {
                 export_only: false,
                 hosted_policy: Some(HostedSessionPolicy {
                     abs_exp: abs_at_12,
-                    native: false,
                 }),
             },
         )
         .unwrap();
-        assert_eq!(after_t12.refresh_claims.exp, (t12 + *HOSTED_WEB_REFRESH_IDLE).timestamp());
+        assert_eq!(after_t12.refresh_claims.exp, (t12 + *HOSTED_REFRESH_IDLE).timestamp());
 
         let t19 = t(19 * 3600);
         let abs_at_19 = validate_hosted_refresh_claims(&after_t12.refresh_claims, t19.timestamp()).unwrap();
@@ -936,13 +887,12 @@ mod tests {
                 export_only: false,
                 hosted_policy: Some(HostedSessionPolicy {
                     abs_exp: abs_at_19,
-                    native: false,
                 }),
             },
         )
         .unwrap();
-        assert_eq!(after_t19.refresh_claims.exp, (t0 + *HOSTED_WEB_REFRESH_ABSOLUTE).timestamp());
-        assert_eq!(after_t19.refresh_claims.abs_exp, Some((t0 + *HOSTED_WEB_REFRESH_ABSOLUTE).timestamp()));
+        assert_eq!(after_t19.refresh_claims.exp, (t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp());
+        assert_eq!(after_t19.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
 
         // Refresh 2 minutes before the 24 h cap clamps even the 15-minute access token to 24 h.
         let t_near_end = t(24 * 3600 - 120);
@@ -960,126 +910,68 @@ mod tests {
                 export_only: false,
                 hosted_policy: Some(HostedSessionPolicy {
                     abs_exp: abs_at_19,
-                    native: false,
                 }),
             },
         )
         .unwrap();
-        assert_eq!(near_end.access_claims.exp, (t0 + *HOSTED_WEB_REFRESH_ABSOLUTE).timestamp());
+        assert_eq!(near_end.access_claims.exp, (t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp());
 
         // Absolute expiry exact boundary: valid 1 s before 24 h, refused at exactly 24 h.
-        let abs_boundary = (t0 + *HOSTED_WEB_REFRESH_ABSOLUTE).timestamp();
+        let abs_boundary = (t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp();
         assert!(validate_hosted_refresh_claims(&after_t19.refresh_claims, abs_boundary - 1).is_ok());
         assert!(validate_hosted_refresh_claims(&after_t19.refresh_claims, abs_boundary).is_err());
     }
 
     #[test]
-    fn hosted_native_refresh_caps_at_14d_idle_and_30d_absolute() {
+    fn unattested_desktop_and_mobile_clients_receive_web_ceiling_and_no_native_claim() {
         let user = test_user(Some("org-1"));
-        let device = test_device(&user, DeviceType::Android);
         let t0 = t(0);
-        let native = is_native_sso_session(&device, Some("mobile"), "bitwarden://sso-callback", "https://vault.test");
-        assert!(native);
 
-        let initial = build_sso_auth_tokens(
-            &device,
-            &user,
-            SsoTokenInput {
-                access_nbf: t0.timestamp(),
-                access_exp: (t0 + TimeDelta::try_minutes(15).unwrap()).timestamp(),
-                access_token: "at-mob-1".to_owned(),
-                refresh_token: Some(("rt-mob-1".to_owned(), None)),
-                client_id: Some("mobile".to_owned()),
-                now: t0,
-                multi_tenant: true,
-                export_only: false,
-                hosted_policy: Some(HostedSessionPolicy::new(t0, native)),
-            },
-        )
-        .unwrap();
+        for (device_type, client_id) in [
+            (DeviceType::LinuxDesktop, "desktop"),
+            (DeviceType::WindowsDesktop, "desktop"),
+            (DeviceType::MacOsDesktop, "desktop"),
+            (DeviceType::Android, "mobile"),
+            (DeviceType::Ios, "mobile"),
+        ] {
+            let device = test_device(&user, device_type);
+            let tokens = build_sso_auth_tokens(
+                &device,
+                &user,
+                SsoTokenInput {
+                    access_nbf: t0.timestamp(),
+                    access_exp: (t0 + TimeDelta::try_hours(2).unwrap()).timestamp(),
+                    access_token: "at-unattested".to_owned(),
+                    refresh_token: Some(("rt-unattested".to_owned(), None)),
+                    client_id: Some(client_id.to_owned()),
+                    now: t0,
+                    multi_tenant: true,
+                    export_only: false,
+                    hosted_policy: Some(HostedSessionPolicy::new(t0)),
+                },
+            )
+            .unwrap();
 
-        assert_eq!(initial.refresh_claims.exp, (t0 + *HOSTED_NATIVE_REFRESH_IDLE).timestamp());
-        assert_eq!(initial.refresh_claims.abs_exp, Some((t0 + *HOSTED_NATIVE_REFRESH_ABSOLUTE).timestamp()));
-        assert_eq!(initial.refresh_claims.native_session, Some(true));
+            assert_eq!(tokens.access_claims.exp, (t0 + *HOSTED_ACCESS_MAX_VALIDITY).timestamp());
+            assert_eq!(tokens.refresh_claims.exp, (t0 + *HOSTED_REFRESH_IDLE).timestamp());
+            assert_eq!(tokens.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
 
-        // Idle boundary at 14 d.
-        let idle_boundary = (t0 + *HOSTED_NATIVE_REFRESH_IDLE).timestamp();
-        assert!(validate_hosted_refresh_claims(&initial.refresh_claims, idle_boundary - 1).is_ok());
-        assert!(validate_hosted_refresh_claims(&initial.refresh_claims, idle_boundary).is_err());
+            let claims_json = serde_json::to_value(&tokens.refresh_claims).unwrap();
+            assert!(
+                claims_json.get("native_session").is_none(),
+                "unattested {client_id} must not receive native_session claim"
+            );
 
-        // Active refresh at day 10 slides idle to day 24; refresh at day 20 clamps idle to day 30 absolute cap.
-        let t10d = t(10 * 86_400);
-        let abs_10 = validate_hosted_refresh_claims(&initial.refresh_claims, t10d.timestamp()).unwrap();
-        let after_10d = build_sso_auth_tokens(
-            &device,
-            &user,
-            SsoTokenInput {
-                access_nbf: t10d.timestamp(),
-                access_exp: (t10d + TimeDelta::try_minutes(15).unwrap()).timestamp(),
-                access_token: "at-mob-2".to_owned(),
-                refresh_token: Some(("rt-mob-2".to_owned(), None)),
-                client_id: Some("mobile".to_owned()),
-                now: t10d,
-                multi_tenant: true,
-                export_only: false,
-                hosted_policy: Some(HostedSessionPolicy {
-                    abs_exp: abs_10,
-                    native: true,
-                }),
-            },
-        )
-        .unwrap();
-        assert_eq!(after_10d.refresh_claims.exp, (t10d + *HOSTED_NATIVE_REFRESH_IDLE).timestamp());
-
-        let t20d = t(20 * 86_400);
-        let abs = validate_hosted_refresh_claims(&after_10d.refresh_claims, t20d.timestamp()).unwrap();
-        let after_20d = build_sso_auth_tokens(
-            &device,
-            &user,
-            SsoTokenInput {
-                access_nbf: t20d.timestamp(),
-                access_exp: (t20d + TimeDelta::try_minutes(15).unwrap()).timestamp(),
-                access_token: "at-mob-3".to_owned(),
-                refresh_token: Some(("rt-mob-3".to_owned(), None)),
-                client_id: Some("mobile".to_owned()),
-                now: t20d,
-                multi_tenant: true,
-                export_only: false,
-                hosted_policy: Some(HostedSessionPolicy {
-                    abs_exp: abs,
-                    native: true,
-                }),
-            },
-        )
-        .unwrap();
-        assert_eq!(after_20d.refresh_claims.exp, (t0 + *HOSTED_NATIVE_REFRESH_ABSOLUTE).timestamp());
-
-        let abs_boundary = (t0 + *HOSTED_NATIVE_REFRESH_ABSOLUTE).timestamp();
-        assert!(validate_hosted_refresh_claims(&after_20d.refresh_claims, abs_boundary - 1).is_ok());
-        assert!(validate_hosted_refresh_claims(&after_20d.refresh_claims, abs_boundary).is_err());
-    }
-
-    #[test]
-    fn native_session_classification_refuses_web_spoofing() {
-        let user = test_user(Some("org-1"));
-        let android = test_device(&user, DeviceType::Android);
-        let linux = test_device(&user, DeviceType::LinuxDesktop);
-        let chrome = test_device(&user, DeviceType::ChromeBrowser);
-        let ext = test_device(&user, DeviceType::ChromeExtension);
-        let cli = test_device(&user, DeviceType::LinuxCLI);
-        let domain = "https://vault.krotri.app";
-        let web_cb = "https://vault.krotri.app/sso-connector.html";
-
-        assert!(is_native_sso_session(&android, Some("mobile"), "bitwarden://sso-callback", domain));
-        assert!(is_native_sso_session(&linux, Some("desktop"), "http://localhost:8065", domain));
-        // Web callback never gets native TTL even if client claims mobile/Android on /token.
-        assert!(!is_native_sso_session(&android, Some("mobile"), web_cb, domain));
-        assert!(!is_native_sso_session(&linux, Some("desktop"), web_cb, domain));
-        // Browser, extension, CLI, and mismatched client_id stay on web TTL.
-        assert!(!is_native_sso_session(&chrome, Some("web"), web_cb, domain));
-        assert!(!is_native_sso_session(&chrome, Some("mobile"), "bitwarden://sso-callback", domain));
-        assert!(!is_native_sso_session(&ext, Some("browser"), web_cb, domain));
-        assert!(!is_native_sso_session(&cli, Some("cli"), "http://localhost:8065", domain));
+            // Enforces 8 h idle / 24 h absolute (strictly <= 14 d / 30 d).
+            assert!(
+                validate_hosted_refresh_claims(&tokens.refresh_claims, (t0 + *HOSTED_REFRESH_IDLE).timestamp())
+                    .is_err()
+            );
+            assert!(
+                validate_hosted_refresh_claims(&tokens.refresh_claims, (t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp())
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1108,7 +1000,7 @@ mod tests {
                 now: t0,
                 multi_tenant: true,
                 export_only: false,
-                hosted_policy: Some(HostedSessionPolicy::new(t0, false)),
+                hosted_policy: Some(HostedSessionPolicy::new(t0)),
             },
         )
         .unwrap();
@@ -1136,13 +1028,13 @@ mod tests {
                 now: t0,
                 multi_tenant: true,
                 export_only: false,
-                hosted_policy: Some(HostedSessionPolicy::new(t0, false)),
+                hosted_policy: Some(HostedSessionPolicy::new(t0)),
             },
         )
         .unwrap();
         assert_eq!(longer.access_claims.exp, (t0 + *HOSTED_ACCESS_MAX_VALIDITY).timestamp());
-        assert_eq!(longer.refresh_claims.exp, (t0 + *HOSTED_WEB_REFRESH_IDLE).timestamp());
-        assert_eq!(longer.refresh_claims.abs_exp, Some((t0 + *HOSTED_WEB_REFRESH_ABSOLUTE).timestamp()));
+        assert_eq!(longer.refresh_claims.exp, (t0 + *HOSTED_REFRESH_IDLE).timestamp());
+        assert_eq!(longer.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
     }
 
     #[test]
@@ -1194,7 +1086,7 @@ mod tests {
                 now: t0,
                 multi_tenant: true,
                 export_only: false,
-                hosted_policy: Some(HostedSessionPolicy::new(t0, false)),
+                hosted_policy: Some(HostedSessionPolicy::new(t0)),
             },
         )
         .unwrap()
@@ -1244,6 +1136,5 @@ mod tests {
         assert_eq!(tokens.access_claims.exp, (t0 + TimeDelta::try_hours(2).unwrap()).timestamp());
         assert_eq!(tokens.refresh_claims.exp, (t0 + *DEFAULT_REFRESH_VALIDITY).timestamp());
         assert_eq!(tokens.refresh_claims.abs_exp, None);
-        assert_eq!(tokens.refresh_claims.native_session, None);
     }
 }

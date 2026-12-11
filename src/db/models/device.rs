@@ -106,20 +106,6 @@ impl Device {
     pub fn is_mobile(&self) -> bool {
         matches!(DeviceType::from_i32(self.atype), DeviceType::Android | DeviceType::Ios)
     }
-
-    /// Native phone and desktop apps eligible for the hosted native session ceiling (14 d idle / 30 d abs).
-    pub fn is_native_device(&self) -> bool {
-        matches!(
-            DeviceType::from_i32(self.atype),
-            DeviceType::Android
-                | DeviceType::Ios
-                | DeviceType::AndroidAmazon
-                | DeviceType::WindowsDesktop
-                | DeviceType::MacOsDesktop
-                | DeviceType::LinuxDesktop
-                | DeviceType::Uwp
-        )
-    }
 }
 
 pub struct DeviceWithAuthRequest {

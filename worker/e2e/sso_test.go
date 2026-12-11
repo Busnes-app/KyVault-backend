@@ -153,10 +153,15 @@ const webRedirect = domain + "/sso-connector.html"
 // then the authorization_code grant. It returns the token endpoint's answer.
 func (e *env) ssoSignIn(t *testing.T, base string, claims map[string]any, device string) resp {
 	t.Helper()
+	return e.ssoSignInAs(t, base, claims, device, "web", webRedirect, "10")
+}
+
+func (e *env) ssoSignInAs(t *testing.T, base string, claims map[string]any, device, client, redirect, deviceType string) resp {
+	t.Helper()
 	e.kyid.signIn(claims)
 	verifier := randHex(32)
 	sum := sha256.Sum256([]byte(verifier))
-	q := url.Values{"client_id": {"web"}, "redirect_uri": {webRedirect}, "response_type": {"code"},
+	q := url.Values{"client_id": {client}, "redirect_uri": {redirect}, "response_type": {"code"},
 		"scope": {"api offline_access"}, "state": {"client-" + randHex(8)},
 		"code_challenge": {b64(sum[:])}, "code_challenge_method": {"S256"}}
 	hop := func(u string, cookie string) *http.Response {
@@ -199,12 +204,16 @@ func (e *env) ssoSignIn(t *testing.T, base string, claims map[string]any, device
 	toClient, err := url.Parse(hop(base+back.RequestURI(), cookie).Header.Get("Location"))
 	must(t, err)
 	code := toClient.Query().Get("code")
-	if !strings.HasPrefix(toClient.String(), webRedirect+"?") || code == "" {
+	wantPrefix := redirect
+	if u, err := url.Parse(redirect); err == nil && u.Path == "" {
+		wantPrefix += "/"
+	}
+	if !strings.HasPrefix(toClient.String(), wantPrefix+"?") || code == "" {
 		t.Fatalf("oidc-signin redirected to %s", toClient)
 	}
 	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "code_verifier": {verifier},
-		"client_id": {"web"}, "redirect_uri": {webRedirect}, "scope": {"api offline_access"},
-		"device_identifier": {device}, "device_name": {"e2e"}, "device_type": {"10"}}
+		"client_id": {client}, "redirect_uri": {redirect}, "scope": {"api offline_access"},
+		"device_identifier": {device}, "device_name": {"e2e"}, "device_type": {deviceType}}
 	return call(t, "POST", base+"/identity/connect/token",
 		map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form.Encode()))
 }

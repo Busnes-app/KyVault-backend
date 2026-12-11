@@ -52,11 +52,10 @@ pub static MOBILE_REFRESH_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeD
 pub static DEFAULT_ACCESS_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_hours(2).unwrap());
 
 /// Hosted multi-tenant session ceilings (single-tenant keeps upstream defaults above).
+/// Applied to all unattested hosted SSO clients (web, extension, CLI, desktop, mobile).
 pub static HOSTED_ACCESS_MAX_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_minutes(15).unwrap());
-pub static HOSTED_WEB_REFRESH_IDLE: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_hours(8).unwrap());
-pub static HOSTED_WEB_REFRESH_ABSOLUTE: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_hours(24).unwrap());
-pub static HOSTED_NATIVE_REFRESH_IDLE: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_days(14).unwrap());
-pub static HOSTED_NATIVE_REFRESH_ABSOLUTE: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_days(30).unwrap());
+pub static HOSTED_REFRESH_IDLE: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_hours(8).unwrap());
+pub static HOSTED_REFRESH_ABSOLUTE: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_hours(24).unwrap());
 static JWT_HEADER: LazyLock<Header> = LazyLock::new(|| Header::new(JWT_ALGORITHM));
 
 pub static JWT_LOGIN_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|login", CONFIG.domain_origin()));
@@ -1422,8 +1421,6 @@ pub struct RefreshJwtClaims {
     pub export_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abs_exp: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_session: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1471,7 +1468,6 @@ impl AuthTokens {
             tid: user.tenant_id.clone(),
             export_only: None,
             abs_exp: None,
-            native_session: None,
         };
 
         Self {
@@ -1583,7 +1579,6 @@ mod tests {
             tid: None,
             export_only: None,
             abs_exp: None,
-            native_session: None,
         };
         let v = serde_json::to_value(&claims).unwrap();
         assert!(v.get("abs_exp").is_none());
@@ -1591,15 +1586,13 @@ mod tests {
 
         let hosted = RefreshJwtClaims {
             abs_exp: Some(300),
-            native_session: Some(true),
             tid: Some("org-1".to_owned()),
             ..claims
         };
         let hv = serde_json::to_value(&hosted).unwrap();
         assert_eq!(hv["abs_exp"], 300);
-        assert_eq!(hv["native_session"], true);
+        assert!(hv.get("native_session").is_none());
         let roundtrip: RefreshJwtClaims = serde_json::from_value(hv).unwrap();
         assert_eq!(roundtrip.abs_exp, Some(300));
-        assert_eq!(roundtrip.native_session, Some(true));
     }
 }

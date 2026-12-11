@@ -562,6 +562,25 @@ func TestLiveHostedJourney(t *testing.T) {
 			t.Fatalf("hosted refresh idle exp %d exceeded 8 h or abs_exp %d", gotIdle, absExp)
 		}
 
+		// An unattested client claiming desktop + allowed localhost callback still gets the web ceiling
+		// and no native_session claim.
+		deskBefore := time.Now().Unix()
+		desk := signedIn(t, e.ssoSignInAs(t, r1, bob.claims(), bob.device()+"-desktop", "desktop", "http://localhost:8065", "8"))
+		if desk.RefreshToken == nil {
+			t.Fatal("desktop SSO sign-in returned no refresh_token")
+		}
+		deskRef := decodePayload(*desk.RefreshToken)
+		deskAfter := time.Now().Unix()
+		if _, hasNative := deskRef["native_session"]; hasNative {
+			t.Fatalf("unattested desktop client received native_session claim: %v", deskRef)
+		}
+		if dIdle := intClaim(deskRef, "exp"); dIdle < deskBefore+28740 || dIdle > deskAfter+28800 {
+			t.Fatalf("unattested desktop idle exp %d outside 8 h web ceiling [%d..%d]", dIdle, deskBefore+28740, deskAfter+28800)
+		}
+		if dAbs := intClaim(deskRef, "abs_exp"); dAbs < deskBefore+86340 || dAbs > deskAfter+86400 {
+			t.Fatalf("unattested desktop abs_exp %d outside 24 h web ceiling [%d..%d]", dAbs, deskBefore+86340, deskAfter+86400)
+		}
+
 		// Plant a known device token and verify boundary refusals: idle expired, abs_exp expired, missing abs_exp.
 		devTok := "rt-ceiling-" + bob.uuid
 		e.exec(t, "UPDATE devices SET refresh_token = $3 WHERE uuid = $1 AND user_uuid = $2", bob.device(), bob.uuid, devTok)

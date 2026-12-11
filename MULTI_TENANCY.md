@@ -96,9 +96,10 @@ Two processes share one PostgreSQL database:
 - **Hosted session ceilings.** In multi-tenant mode `DISABLE_2FA_REMEMBER=true` is forced
   unconditionally, `SSO_AUTH_ONLY_NOT_SESSION=true` is refused at startup, access tokens are
   capped at 15 min, KyIdentity-backed SSO refresh sessions are capped at 8 h sliding idle /
-  24 h absolute for web, extension, and CLI clients (14 d idle / 30 d absolute for native
-  mobile/desktop clients), and `export_only` sessions stay capped at ≤ 15 min with no refresh
-  token. Single-tenant mode keeps upstream Vaultwarden lifetimes unchanged.
+  24 h absolute for all unattested clients (web, extension, CLI, desktop, and mobile —
+  strictly ≤ 14 d idle / 30 d absolute; self-declared client/device metadata never grants a
+  longer lifetime), and `export_only` sessions stay capped at ≤ 15 min with no refresh token.
+  Single-tenant mode keeps upstream Vaultwarden lifetimes unchanged.
 
 ### Startup refuses to run multi-tenant without
 
