@@ -1,0 +1,1 @@
+-- Keep MEDIUMTEXT on rollback: narrowing back to TEXT would truncate or fail on sealed values over 65,535 bytes.

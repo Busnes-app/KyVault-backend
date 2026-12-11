@@ -474,6 +474,57 @@ pub fn test_sqlite_conn() -> DbConnInner {
     test_sqlite_conn_at(":memory:")
 }
 
+#[cfg(all(test, any(sqlite, postgresql, mysql)))]
+impl DbPool {
+    pub fn from_test_url(database_url: &str, init_stmts: String) -> Self {
+        let manager = DbConnManager::new(database_url);
+        let pool = Pool::builder()
+            .max_size(1)
+            .min_idle(Some(1))
+            .idle_timeout(None)
+            .connection_customizer(Box::new(DbConnOptions {
+                init_stmts,
+            }))
+            .build(manager)
+            .expect("build test pool");
+        Self {
+            pool: Some(pool),
+            semaphore: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    pub async fn get_test(&self) -> DbConn {
+        let permit = Arc::clone(&self.semaphore).acquire_owned().await.expect("test semaphore");
+        let pool = self.pool.as_ref().expect("DbPool.pool should always be Some()").clone();
+        let c = run_blocking(move || pool.get_timeout(Duration::from_secs(30)))
+            .await
+            .expect("Error retrieving test connection from pool");
+        DbConn {
+            conn: Arc::new(Mutex::new(Some(c))),
+            permit: Some(permit),
+        }
+    }
+}
+
+/// In-memory SQLite pool with every migration applied and foreign keys enforced.
+#[cfg(all(test, sqlite))]
+pub async fn test_sqlite_pool() -> DbPool {
+    use diesel_migrations::MigrationHarness;
+    let pool = DbPool::from_test_url("sqlite://:memory:?mode=memory", String::new());
+    let conn = pool.get_test().await;
+    conn.run(|conn| {
+        let sqlite = match conn {
+            DbConnInner::Sqlite(sqlite) => sqlite,
+            #[cfg(any(mysql, postgresql))]
+            _ => unreachable!("expected SQLite"),
+        };
+        sqlite.run_pending_migrations(sqlite_migrations::MIGRATIONS).expect("run sqlite migrations");
+        diesel::sql_query("PRAGMA foreign_keys = ON").execute(conn).expect("enable foreign keys");
+    })
+    .await;
+    pool
+}
+
 /// SQLite connection at `url` with migrations applied, foreign keys enforced, and a busy timeout
 /// so multi-thread concurrency tests can share a file-backed database.
 #[cfg(all(test, sqlite))]
@@ -484,6 +535,120 @@ pub fn test_sqlite_conn_at(url: &str) -> DbConnInner {
     conn.run_pending_migrations(sqlite_migrations::MIGRATIONS).expect("run sqlite migrations");
     diesel::sql_query("PRAGMA foreign_keys = ON").execute(&mut conn).expect("enable foreign keys");
     DbConnInner::Sqlite(conn)
+}
+
+/// Isolated PostgreSQL test schema with all migrations applied; dropped automatically on `Drop`.
+#[cfg(all(test, postgresql))]
+pub struct TestPgDb {
+    dsn: String,
+    schema: String,
+}
+
+#[cfg(all(test, postgresql))]
+impl TestPgDb {
+    pub fn create(dsn: &str) -> Self {
+        use diesel_migrations::MigrationHarness;
+        let schema = format!("kv_test_{}", crate::crypto::generate_id::<8>());
+        let mut admin = diesel::pg::PgConnection::establish(dsn).expect("connect postgresql");
+        diesel::sql_query(format!("CREATE SCHEMA \"{schema}\"")).execute(&mut admin).expect("create pg schema");
+        let db = Self {
+            dsn: dsn.to_owned(),
+            schema,
+        };
+        let mut conn = db.connect_raw();
+        conn.run_pending_migrations(postgresql_migrations::MIGRATIONS).expect("run postgresql migrations");
+        db
+    }
+
+    fn connect_raw(&self) -> diesel::pg::PgConnection {
+        let mut conn = diesel::pg::PgConnection::establish(&self.dsn).expect("connect postgresql");
+        diesel::sql_query(format!("SET search_path TO \"{}\"", self.schema))
+            .execute(&mut conn)
+            .expect("set pg search_path");
+        conn
+    }
+
+    pub fn connect(&self) -> DbConnInner {
+        DbConnInner::Postgresql(self.connect_raw())
+    }
+
+    pub fn pool(&self) -> DbPool {
+        DbPool::from_test_url(&self.dsn, format!("SET search_path TO \"{}\"", self.schema))
+    }
+}
+
+#[cfg(all(test, postgresql))]
+impl Drop for TestPgDb {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = diesel::pg::PgConnection::establish(&self.dsn) {
+            drop(diesel::sql_query(format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", self.schema)).execute(&mut admin));
+        }
+    }
+}
+
+/// Isolated MySQL test database with all migrations applied; dropped automatically on `Drop`.
+#[cfg(all(test, mysql))]
+pub struct TestMysqlDb {
+    admin_dsn: String,
+    db_dsn: String,
+    database: String,
+}
+
+#[cfg(all(test, mysql))]
+impl TestMysqlDb {
+    pub fn create(dsn: &str) -> Self {
+        use diesel_migrations::MigrationHarness;
+        let database = format!("kv_test_{}", crate::crypto::generate_id::<8>());
+        let mut admin = diesel::mysql::MysqlConnection::establish(dsn).expect("connect mysql");
+        diesel::sql_query(format!("CREATE DATABASE `{database}`")).execute(&mut admin).expect("create mysql db");
+        let mut parsed = url::Url::parse(dsn).expect("parse mysql dsn");
+        parsed.set_path(&format!("/{database}"));
+        let db = Self {
+            admin_dsn: dsn.to_owned(),
+            db_dsn: parsed.into(),
+            database,
+        };
+        let mut conn = db.connect_raw();
+        diesel::sql_query("SET FOREIGN_KEY_CHECKS = 0").execute(&mut conn).expect("disable fk checks");
+        conn.run_pending_migrations(mysql_migrations::MIGRATIONS).expect("run mysql migrations");
+        diesel::sql_query("SET FOREIGN_KEY_CHECKS = 1").execute(&mut conn).expect("enable fk checks");
+        db
+    }
+
+    fn connect_raw(&self) -> diesel::mysql::MysqlConnection {
+        diesel::mysql::MysqlConnection::establish(&self.db_dsn).expect("connect mysql test db")
+    }
+
+    pub fn connect(&self) -> DbConnInner {
+        DbConnInner::Mysql(self.connect_raw())
+    }
+
+    pub fn pool(&self) -> DbPool {
+        DbPool::from_test_url(&self.db_dsn, String::new())
+    }
+
+    pub fn revert_last_migration(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use diesel_migrations::MigrationHarness;
+        let mut conn = self.connect_raw();
+        conn.revert_last_migration(mysql_migrations::MIGRATIONS)?;
+        Ok(())
+    }
+
+    pub fn run_pending_migrations(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use diesel_migrations::MigrationHarness;
+        let mut conn = self.connect_raw();
+        conn.run_pending_migrations(mysql_migrations::MIGRATIONS)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, mysql))]
+impl Drop for TestMysqlDb {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = diesel::mysql::MysqlConnection::establish(&self.admin_dsn) {
+            drop(diesel::sql_query(format!("DROP DATABASE IF EXISTS `{}`", self.database)).execute(&mut admin));
+        }
+    }
 }
 
 // Embed the migrations from the migrations folder into the application

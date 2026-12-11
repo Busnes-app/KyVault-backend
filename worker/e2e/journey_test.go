@@ -1078,7 +1078,9 @@ func TestLiveHostedJourney(t *testing.T) {
 		}, nil); err != nil || ws.code == 101 {
 			t.Fatalf("export session opened the notifications hub: %v %d", err, ws.code)
 		}
-		devToken := e.str(t, "SELECT refresh_token FROM devices WHERE uuid = $1 AND user_uuid = $2", alice.device(), alice.uuid)
+		// The server stores only a hash, so plant a known (legacy plaintext) token for the forged JWT
+		devToken := "rt-forged-" + alice.uuid
+		e.exec(t, "UPDATE devices SET refresh_token = $3 WHERE uuid = $1 AND user_uuid = $2", alice.device(), alice.uuid, devToken)
 		forged := signRS256(e.vaultKey, map[string]any{"alg": "RS256", "typ": "JWT"}, map[string]any{
 			"nbf": now - 5, "exp": now + 3600, "iss": domain + "|login", "sub": "sso",
 			"device_token": devToken, "tid": orgA, "export_only": true,
