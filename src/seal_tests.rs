@@ -703,6 +703,54 @@ mod db_suite {
         let org1_key = OrganizationApiKey::find_by_org_uuid(&OrganizationId::from(org1), conn).await.unwrap();
         assert_eq!(org1_key.api_key(), None);
     }
+
+    /// `TwoFactor::swap_data` must compare against opened data, seal updated rows, and reject stale callers.
+    pub async fn twofactor_swap_data_works_on_sealed_rows(conn: &DbConn) {
+        let (uid_str, _, _) = conn.run(|c| seed_user(c, 99, "RECOVER99", "APIKEY99", "TOTP99")).await;
+        let uid = UserId::from(uid_str);
+
+        let tf = TwoFactor::new(uid.clone(), TwoFactorType::StepUp, "state-1".to_owned());
+        tf.save(conn).await.unwrap();
+
+        let (tf_id, raw1): (String, String) = conn
+            .run({
+                let uid = uid.clone();
+                move |c| {
+                    twofactor::table
+                        .filter(twofactor::user_uuid.eq(&uid))
+                        .filter(twofactor::atype.eq(TwoFactorType::StepUp as i32))
+                        .select((twofactor::uuid, twofactor::data))
+                        .first(c)
+                        .unwrap()
+                }
+            })
+            .await;
+        assert!(crypto::is_sealed(&raw1), "saved step-up row must be sealed at rest");
+
+        let loaded = TwoFactor::find_by_user_and_type(&uid, TwoFactorType::StepUp, conn).await.unwrap();
+        assert_eq!(loaded.data, "state-1");
+
+        assert!(loaded.swap_data(Some("state-2".to_owned()), conn).await.unwrap());
+        assert!(
+            !loaded.swap_data(Some("state-stale".to_owned()), conn).await.unwrap(),
+            "stale swap_data must not overwrite newer state",
+        );
+
+        let raw2 = conn
+            .run({
+                let id = tf_id.clone();
+                move |c| twofactor_data(c, &id)
+            })
+            .await;
+        assert!(crypto::is_sealed(&raw2), "updated step-up row must stay sealed at rest");
+        assert_eq!(crypto::open("twofactor", "data", &tf_id, &raw2).as_deref(), Some("state-2"));
+
+        let loaded2 = TwoFactor::find_by_user_and_type(&uid, TwoFactorType::StepUp, conn).await.unwrap();
+        assert_eq!(loaded2.data, "state-2");
+        assert!(loaded2.swap_data(None, conn).await.unwrap());
+        assert!(!loaded2.swap_data(None, conn).await.unwrap(), "second delete must return false");
+        assert!(TwoFactor::find_by_user_and_type(&uid, TwoFactorType::StepUp, conn).await.is_none());
+    }
 }
 
 #[cfg(any(postgresql, mysql))]
@@ -781,6 +829,13 @@ mod sqlite_stored_secret_tests {
         let conn = pool.get_test().await;
         db_suite::startup_migrations_skip_unopenable_and_corrupt_sealed_rows(&conn).await;
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn twofactor_swap_data_works_on_sealed_rows() {
+        let pool = test_sqlite_pool().await;
+        let conn = pool.get_test().await;
+        db_suite::twofactor_swap_data_works_on_sealed_rows(&conn).await;
+    }
 }
 
 #[cfg(postgresql)]
@@ -847,6 +902,17 @@ mod postgresql_stored_secret_tests {
         let pool = db.pool();
         let conn = pool.get_test().await;
         db_suite::startup_migrations_skip_unopenable_and_corrupt_sealed_rows(&conn).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn twofactor_swap_data_works_on_sealed_rows() {
+        let Some(dsn) = external_test_dsn("KY_TEST_POSTGRES_DSN") else {
+            return;
+        };
+        let db = TestPgDb::create(&dsn);
+        let pool = db.pool();
+        let conn = pool.get_test().await;
+        db_suite::twofactor_swap_data_works_on_sealed_rows(&conn).await;
     }
 }
 
@@ -926,6 +992,17 @@ mod mysql_stored_secret_tests {
         let pool = db.pool();
         let conn = pool.get_test().await;
         db_suite::startup_migrations_skip_unopenable_and_corrupt_sealed_rows(&conn).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn twofactor_swap_data_works_on_sealed_rows() {
+        let Some(dsn) = external_test_dsn("KY_TEST_MYSQL_DSN") else {
+            return;
+        };
+        let db = TestMysqlDb::create(&dsn);
+        let pool = db.pool();
+        let conn = pool.get_test().await;
+        db_suite::twofactor_swap_data_works_on_sealed_rows(&conn).await;
     }
 }
 

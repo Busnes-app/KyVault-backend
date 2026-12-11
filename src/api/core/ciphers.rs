@@ -482,10 +482,32 @@ pub async fn update_cipher_rotated(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AttachmentUpdates {
-    /// Normal cipher updates on hosted refuse changes to existing attachment keys or file names.
+    /// Normal cipher updates on hosted refuse item-key changes while the cipher has attachments,
+    /// and refuse changes to existing attachment keys or file names.
     RejectChanges,
-    /// Authenticated key rotation may update attachment keys and file names with the cipher.
+    /// Personal-to-organization transfer rewraps the item key under the organization key.
+    AllowOwnershipRewrap,
+    /// Authenticated key rotation may update the item key and attachment keys or file names.
     AllowRotation,
+}
+
+/// Hosted (`TENANCY_MODE=multi`) forbids normal cipher updates from changing or removing a
+/// cipher's item key while it has attachments, whether or not `attachments2` is submitted:
+/// existing attachment keys stay wrapped by the old item key and would become unreadable.
+/// Only explicit key rotation or personal-to-organization ownership rewrap may change it.
+fn check_hosted_item_key_update(
+    current_key: Option<&str>,
+    incoming_key: Option<&str>,
+    has_attachments: bool,
+    mode: AttachmentUpdates,
+) -> EmptyResult {
+    if matches!(mode, AttachmentUpdates::AllowRotation | AttachmentUpdates::AllowOwnershipRewrap) {
+        return Ok(());
+    }
+    if has_attachments && current_key != incoming_key {
+        err!("Item key cannot be changed while the item has attachments outside key rotation")
+    }
+    Ok(())
 }
 
 /// Hosted (`TENANCY_MODE=multi`) forbids normal cipher updates from changing an existing
@@ -621,6 +643,15 @@ async fn apply_cipher_data(
     } else {
         err!("Data missing")
     };
+
+    if CONFIG.is_multi_tenant() && cipher.key != data.key {
+        let key_mode = match attachment_updates {
+            AttachmentUpdates::AllowOwnershipRewrap if !transfer_cipher => AttachmentUpdates::RejectChanges,
+            other => other,
+        };
+        let has_attachments = !Attachment::find_by_cipher(&cipher.uuid, conn).await.is_empty();
+        check_hosted_item_key_update(cipher.key.as_deref(), data.key.as_deref(), has_attachments, key_mode)?;
+    }
 
     cipher.key = data.key;
     cipher.name = data.name;
@@ -1530,13 +1561,18 @@ async fn share_cipher(
     if ut != UpdateType::None {
         check_not_stale(&cipher, &data.cipher)?;
     }
+    let mode = if cipher.organization_uuid.is_none() && data.cipher.organization_id.is_some() {
+        AttachmentUpdates::AllowOwnershipRewrap
+    } else {
+        AttachmentUpdates::RejectChanges
+    };
     let follow_up = apply_cipher_data(
         &mut cipher,
         data.cipher,
         headers,
         Some(&shared_to_collections),
         &[],
-        AttachmentUpdates::RejectChanges,
+        mode,
         conn,
         UpdateType::None,
     )
@@ -2990,6 +3026,49 @@ mod tests {
         assert!(
             check_hosted_attachment_update(&saved, &new_key, AttachmentUpdates::AllowRotation).unwrap(),
             "authenticated key rotation may update attachment keys and names",
+        );
+    }
+
+    #[test]
+    fn hosted_item_key_update_refuses_changes_with_attachments_outside_rotation_or_rewrap() {
+        let key = Some("2.item-key");
+        let other = Some("2.other-item-key");
+
+        assert!(
+            check_hosted_item_key_update(key, key, true, AttachmentUpdates::RejectChanges).is_ok(),
+            "unchanged item key must be accepted on normal updates",
+        );
+        assert!(
+            check_hosted_item_key_update(key, other, true, AttachmentUpdates::RejectChanges).is_err(),
+            "normal update must refuse changing the item key while attachments exist",
+        );
+        assert!(
+            check_hosted_item_key_update(key, None, true, AttachmentUpdates::RejectChanges).is_err(),
+            "normal update must refuse removing the item key while attachments exist",
+        );
+        assert!(
+            check_hosted_item_key_update(None, key, true, AttachmentUpdates::RejectChanges).is_err(),
+            "normal update must refuse adding an item key while attachments exist",
+        );
+        assert!(
+            check_hosted_item_key_update(None, None, true, AttachmentUpdates::RejectChanges).is_ok(),
+            "unchanged null item key must be accepted on normal updates",
+        );
+        assert!(
+            check_hosted_item_key_update(key, other, false, AttachmentUpdates::RejectChanges).is_ok(),
+            "items without attachments may change item key on normal updates",
+        );
+        assert!(
+            check_hosted_item_key_update(key, None, false, AttachmentUpdates::RejectChanges).is_ok(),
+            "items without attachments may remove item key on normal updates",
+        );
+        assert!(
+            check_hosted_item_key_update(key, other, true, AttachmentUpdates::AllowRotation).is_ok(),
+            "authenticated key rotation may change item key with attachments",
+        );
+        assert!(
+            check_hosted_item_key_update(key, other, true, AttachmentUpdates::AllowOwnershipRewrap).is_ok(),
+            "personal-to-organization ownership rewrap may change item key with attachments",
         );
     }
 }

@@ -3540,6 +3540,54 @@ mod tests {
     }
 
     #[test]
+    fn hosted_save_blocks_item_key_change_with_attachment_unless_drop_all() {
+        use crate::db::models::{Cipher, HostedBatchExtras, RevisionMode};
+
+        let c = &mut test_sqlite_conn();
+        let served = cells();
+        active_tenant(c, "t1");
+        user(c, "u1", "t1", "sub1");
+        cipher(c, "c1", Some("u1"), None, "t1");
+        diesel::update(ciphers::table.find("c1")).set(ciphers::key.eq(Some("2.orig-item-key"))).execute(c).unwrap();
+        exec(
+            c,
+            "INSERT INTO attachments (id, cipher_uuid, file_name, file_size, akey, tenant_id) \
+             VALUES ('a1', 'c1', '2.fname', 64, '2.att-key', 't1')",
+        );
+        diesel::update(tenants::table.find("t1"))
+            .set((tenants::storage_ceiling_bytes.eq(1_000_000), tenants::storage_grant_expires_at.eq(Some(NOW + 300))))
+            .execute(c)
+            .unwrap();
+
+        let save_with_key = |c: &mut DbConnInner, key: Option<&str>, revisions: RevisionMode| {
+            let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
+            item.key = key.map(str::to_owned);
+            item.data = "updated".to_owned();
+            let extras = HostedBatchExtras {
+                revisions,
+                ..Default::default()
+            };
+            Tenant::save_hosted_import_inner(c, "t1", &[item], &[], extras, 900, &served, 10, NOW)
+        };
+
+        assert!(
+            save_with_key(c, Some("2.other-item-key"), RevisionMode::WhenDue).is_err(),
+            "normal hosted save must reject changing item key while an attachment exists",
+        );
+        assert!(
+            save_with_key(c, None, RevisionMode::WhenDue).is_err(),
+            "normal hosted save must reject removing item key while an attachment exists",
+        );
+        let kept: Cipher = ciphers::table.find("c1").first(c).unwrap();
+        assert_eq!(kept.key.as_deref(), Some("2.orig-item-key"));
+
+        save_with_key(c, Some("2.orig-item-key"), RevisionMode::WhenDue).unwrap();
+        save_with_key(c, Some("2.rotated-item-key"), RevisionMode::DropAll).unwrap();
+        let rotated: Cipher = ciphers::table.find("c1").first(c).unwrap();
+        assert_eq!(rotated.key.as_deref(), Some("2.rotated-item-key"));
+    }
+
+    #[test]
     fn failed_collection_link_rolls_back_the_transfer() {
         use crate::db::models::{Cipher, CipherId, CollectionId, OrganizationId};
 
@@ -4207,7 +4255,7 @@ mod tests {
 
     #[test]
     fn rotation_saves_cipher_and_attachment_keys_together() {
-        use crate::db::models::Cipher;
+        use crate::db::models::{Cipher, HostedBatchExtras, RevisionMode};
 
         let c = &mut test_sqlite_conn();
         v2_setup(c, &["att"], 1);
@@ -4217,6 +4265,23 @@ mod tests {
             (k, a)
         };
         let before = stored(c);
+        let rotate = |c: &mut DbConnInner, cipher: &Cipher, atts: &[Attachment]| {
+            let extras = HostedBatchExtras {
+                revisions: RevisionMode::DropAll,
+                ..Default::default()
+            };
+            Tenant::save_hosted_import_inner(
+                c,
+                "t1",
+                std::slice::from_ref(cipher),
+                atts,
+                extras,
+                900,
+                &cells(),
+                10,
+                NOW,
+            )
+        };
 
         let mut rotated = ciphers::table.find("c1").first::<Cipher>(c).unwrap();
         rotated.key = Some("k".to_owned()); // 1 byte: fits the headroom alone
@@ -4224,7 +4289,7 @@ mod tests {
         att.akey = Some("new-attachment-key".to_owned());
 
         // The attachment key's growth exceeds the grant, so neither the cipher nor the key changes.
-        assert!(Tenant::save_cipher_enforcing_grant_inner(c, "t1", &rotated, &[att], 900, &cells(), 10, NOW).is_err());
+        assert!(rotate(c, &rotated, &[att]).is_err());
         assert_eq!(stored(c), before);
 
         // With room, both land together and the payload size is untouched.
@@ -4235,16 +4300,14 @@ mod tests {
         let mut att = v2_att("att");
         att.akey = Some("new-attachment-key".to_owned());
         att.file_size = 999_999;
-        Tenant::save_cipher_enforcing_grant_inner(c, "t1", &rotated, &[att], 900, &cells(), 10, NOW).unwrap();
+        rotate(c, &rotated, &[att]).unwrap();
         assert_eq!(stored(c), (Some("k".to_owned()), Some("new-attachment-key".to_owned())));
         assert_eq!(attachments::table.find("att").select(attachments::file_size).first::<i64>(c).unwrap(), 100);
 
         // An attachment of another cipher is refused.
         let mut foreign = v2_att("att");
         foreign.cipher_uuid = CipherId::from("c2".to_owned());
-        assert!(
-            Tenant::save_cipher_enforcing_grant_inner(c, "t1", &rotated, &[foreign], 900, &cells(), 10, NOW).is_err()
-        );
+        assert!(rotate(c, &rotated, &[foreign]).is_err());
     }
 
     #[test]

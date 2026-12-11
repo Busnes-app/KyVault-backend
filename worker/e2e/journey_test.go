@@ -871,6 +871,115 @@ func TestLiveHostedJourney(t *testing.T) {
 			t.Fatalf("normal edit omitting attachments2: %d %s", r.code, r.body)
 		}
 		checkStoredMeta("after omitted attachments2 edit")
+		// Normal updates on a null-key item with attachments cannot introduce an item key.
+		{
+			body, _ := json.Marshal(map[string]any{
+				"type":         2,
+				"name":         encString(alice.userKey, []byte("poisoned item key")),
+				"notes":        encString(alice.userKey, []byte("bad")),
+				"key":          encString(alice.userKey, []byte("injected-item-key")),
+				"secureNote":   map[string]int{"type": 0},
+				"encryptedFor": alice.uuid,
+			})
+			if r := call(t, "PUT", r1+"/api/ciphers/"+four, bearer(tok), body); r.code != 400 {
+				t.Fatalf("PUT adding item key to null-key item with attachment: want 400, got %d %s", r.code, r.body)
+			}
+			if e.num(t, "SELECT count(*) FROM ciphers WHERE uuid = $1 AND key IS NULL", four) != 1 {
+				t.Fatal("refused PUT changed null item key")
+			}
+		}
+		// A hosted cipher with a non-null item key and an uploaded attachment refuses normal
+		// updates that change or omit the item key, whether or not attachments2 is present.
+		{
+			itemKey := encString(alice.userKey, []byte("cipher-item-key-v1"))
+			createBody, _ := json.Marshal(map[string]any{
+				"type":         2,
+				"name":         encString(alice.userKey, []byte("keyed attachment holder")),
+				"key":          itemKey,
+				"secureNote":   map[string]int{"type": 0},
+				"encryptedFor": alice.uuid,
+			})
+			cr := call(t, "POST", r1+"/api/ciphers", bearer(tok), createBody)
+			if cr.code != 200 {
+				t.Fatalf("create keyed cipher: %d %s", cr.code, cr.body)
+			}
+			var created struct {
+				ID string `json:"id"`
+			}
+			cr.json(t, &created)
+			keyed := created.ID
+
+			var kAtt struct {
+				AttachmentID string `json:"attachmentId"`
+			}
+			if r := createAttachment(t, r1, tok, keyed, 64); r.code != 200 {
+				t.Fatalf("create keyed attachment: %d %s", r.code, r.body)
+			} else {
+				r.json(t, &kAtt)
+			}
+			if r := uploadAttachment(t, r1, tok, keyed, kAtt.AttachmentID, 64); r.code != 200 {
+				t.Fatalf("upload keyed attachment: %d %s", r.code, r.body)
+			}
+			var kAttKey, kAttName string
+			must(t, e.db.QueryRow(context.Background(),
+				"SELECT akey, file_name FROM attachments WHERE id = $1", kAtt.AttachmentID).Scan(&kAttKey, &kAttName))
+
+			updateKeyed := func(method string, notes string, key *string, att2 map[string]any) resp {
+				payload := map[string]any{
+					"type":         2,
+					"name":         encString(alice.userKey, []byte("keyed attachment holder")),
+					"notes":        encString(alice.userKey, []byte(notes)),
+					"secureNote":   map[string]int{"type": 0},
+					"encryptedFor": alice.uuid,
+				}
+				if key != nil {
+					payload["key"] = *key
+				}
+				if att2 != nil {
+					payload["attachments2"] = att2
+				}
+				body, _ := json.Marshal(payload)
+				return call(t, method, r1+"/api/ciphers/"+keyed, bearer(tok), body)
+			}
+			assertKeyUnchanged := func(ctx string) {
+				if got := e.str(t, "SELECT key FROM ciphers WHERE uuid = $1", keyed); got != itemKey {
+					t.Fatalf("%s: cipher key changed: want %q, got %q", ctx, itemKey, got)
+				}
+			}
+
+			otherKey := encString(alice.userKey, []byte("cipher-item-key-other"))
+			// Changing item key while omitting attachments2 is refused.
+			if r := updateKeyed("PUT", "changed key", &otherKey, nil); r.code != 400 {
+				t.Fatalf("PUT changing item key (no attachments2): want 400, got %d %s", r.code, r.body)
+			}
+			assertKeyUnchanged("after refused PUT item key change")
+			// Changing item key with identical attachments2 is also refused.
+			if r := updateKeyed("PUT", "changed key with att2", &otherKey, map[string]any{
+				kAtt.AttachmentID: map[string]string{"fileName": kAttName, "key": kAttKey},
+			}); r.code != 400 {
+				t.Fatalf("PUT changing item key (with attachments2): want 400, got %d %s", r.code, r.body)
+			}
+			assertKeyUnchanged("after refused PUT item key change with attachments2")
+			// Omitting/removing item key while omitting attachments2 is refused.
+			if r := updateKeyed("POST", "omitted key", nil, nil); r.code != 400 {
+				t.Fatalf("POST omitting item key: want 400, got %d %s", r.code, r.body)
+			}
+			assertKeyUnchanged("after refused POST item key removal")
+			// Preserving the exact item key (omitting attachments2) succeeds.
+			if r := updateKeyed("PUT", "same key edit", &itemKey, nil); r.code != 200 {
+				t.Fatalf("PUT preserving item key: %d %s", r.code, r.body)
+			}
+			assertKeyUnchanged("after valid edit preserving item key")
+
+			// Clean up keyed item so subtest 5's export sees the expected personal items.
+			kCh := refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+keyed, bearer(tok), nil))
+			if e.stepUp(t, r1, tok, kCh, good(), true) != "ok" {
+				t.Fatal("keyed cleanup step-up")
+			}
+			if r := call(t, "DELETE", r1+"/api/ciphers/"+keyed, withGrant(kCh), nil); r.code != 200 || !gone(keyed) {
+				t.Fatalf("keyed cleanup delete: %d %s", r.code, r.body)
+			}
+		}
 		attGone := func() bool { return e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", stored) == 0 }
 		refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+stored, bearer(tok), nil))
 		ch = refusedChallenge(t, call(t, "POST", r1+"/api/ciphers/"+four+"/attachment/"+stored+"/delete", bearer(tok), nil))

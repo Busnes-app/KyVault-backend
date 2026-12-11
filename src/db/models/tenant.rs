@@ -1080,6 +1080,22 @@ impl Tenant {
                 {
                     err_code!("Cross-tenant cipher write denied", 403);
                 }
+                if let Some(ref old) = existing
+                    && extras.revisions != RevisionMode::DropAll
+                    && old.key != cipher.key
+                {
+                    let attached: bool = diesel::select(diesel::dsl::exists(
+                        attachments::table.filter(attachments::cipher_uuid.eq(&cipher.uuid)),
+                    ))
+                    .get_result(conn)
+                    .map_res("Error checking attachments")?;
+                    if attached {
+                        err_code!(
+                            "Item key cannot be changed while the item has attachments outside key rotation",
+                            400
+                        );
+                    }
+                }
                 if cipher.deleted_at.is_none() && existing.as_ref().is_none_or(|old| old.deleted_at.is_some()) {
                     activating += 1;
                 }

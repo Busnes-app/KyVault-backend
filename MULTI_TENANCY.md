@@ -93,8 +93,9 @@ Two processes share one PostgreSQL database:
   no longer open. An attachment upload
   ticket (`POST /api/ciphers/<id>/attachment/<attachment>`) works once: a populated attachment
   answers `409`. Replacing one is a new attachment plus a step-up-gated delete of the old one.
-  Normal cipher updates cannot change an existing attachment's key or file name (resending
-  unchanged values still succeeds; only authenticated key rotation updates them).
+  Normal cipher updates cannot change an existing attachment's key or file name, nor change or
+  remove the cipher's item key while it has attachments (resending unchanged values still
+  succeeds; only authenticated key rotation or ownership rewrap updates them).
 - Sends and emergency access are always off in multi-tenant mode (D17): startup refuses
   `TENANCY_ALLOW_EMERGENCY_ACCESS=true`. Reinvite and accept also check that grantor and
   grantee share a tenant.
