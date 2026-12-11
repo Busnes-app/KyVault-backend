@@ -324,19 +324,30 @@ impl Membership {
 }
 
 impl OrganizationApiKey {
-    pub fn new(org_uuid: OrganizationId, api_key: String) -> Self {
-        Self {
+    pub fn new(org_uuid: OrganizationId, api_key: &str) -> Self {
+        let mut key = Self {
             uuid: OrgApiKeyId(crate::util::get_uuid()),
 
             org_uuid,
             atype: 0, // Type 0 is the default and only type we support currently
-            api_key,
+            api_key: String::new(),
             revision_date: Utc::now().naive_utc(),
-        }
+        };
+        key.set_api_key(api_key);
+        key
+    }
+
+    /// `api_key` holds the sealed key (bound to this row), or plaintext on a row not yet upgraded.
+    pub fn api_key(&self) -> Option<String> {
+        crate::crypto::open("organization_api_key", "api_key", &self.uuid.to_string(), &self.api_key)
+    }
+
+    pub fn set_api_key(&mut self, key: &str) {
+        self.api_key = crate::crypto::seal("organization_api_key", "api_key", &self.uuid.to_string(), key);
     }
 
     pub fn check_valid_api_key(&self, api_key: &str) -> bool {
-        crate::crypto::ct_eq(&self.api_key, api_key)
+        self.api_key().is_some_and(|key| crate::crypto::ct_eq(key, api_key))
     }
 }
 

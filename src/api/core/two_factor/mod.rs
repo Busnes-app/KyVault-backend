@@ -109,7 +109,7 @@ async fn get_recover(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     data.validate(&user, true, &conn).await?;
 
     Ok(Json(json!({
-        "code": user.totp_recover,
+        "code": user.recovery_code(),
         "object": "twoFactorRecover"
     })))
 }
@@ -118,7 +118,7 @@ async fn generate_recover_code(user: &mut User, conn: &DbConn) {
     if user.totp_recover.is_none() {
         let expected_stamp = user.security_stamp.clone();
         let totp_recover = crypto::encode_random_bytes::<20>(&BASE32);
-        user.totp_recover = Some(totp_recover);
+        user.set_recovery_code(&totp_recover);
         user.update_active(
             &expected_stamp,
             crate::db::models::UserPatch {

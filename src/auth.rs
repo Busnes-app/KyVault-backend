@@ -16,7 +16,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use ipnet::IpNet;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, errors::ErrorKind};
 use num_traits::FromPrimitive;
-use openssl::rsa::Rsa;
+use openssl::{pkey::PKey, rsa::Rsa};
 use ring::hmac;
 use serde::{de::DeserializeOwned, ser::Serialize};
 
@@ -87,7 +87,9 @@ pub async fn initialize_keys() -> Result<(), Error> {
     };
 
     let (priv_key, priv_key_buffer) = if let Some(priv_key_buffer) = priv_key_buffer {
-        (Rsa::private_key_from_pem(priv_key_buffer.to_vec().as_slice())?, priv_key_buffer.to_vec())
+        let priv_key_buffer = priv_key_buffer.to_vec();
+        let priv_key = PKey::private_key_from_pem(&priv_key_buffer)?.rsa()?;
+        (priv_key, priv_key_buffer)
     } else {
         if CONFIG.is_multi_tenant() {
             err!(
@@ -116,6 +118,9 @@ pub async fn initialize_keys() -> Result<(), Error> {
     let prelogin_kdf_key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &priv_key_buffer), b"prelogin-kdf");
     if PRELOGIN_KDF_KEY.set(hmac::Key::new(hmac::HMAC_SHA256, prelogin_kdf_key.as_ref())).is_err() {
         err!("PRELOGIN_KDF_KEY must only be initialized once")
+    }
+    if !crate::crypto::init_seal_key(&priv_key_buffer)? {
+        err!("Seal key must only be initialized once")
     }
     let notify_key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &priv_key_buffer), b"pg-notify");
     crate::tenancy::pubsub::set_notify_key(hmac::Key::new(hmac::HMAC_SHA256, notify_key.as_ref()));

@@ -58,6 +58,8 @@ mod db;
 mod http_client;
 mod mail;
 mod ratelimit;
+#[cfg(test)]
+mod seal_tests;
 mod sso;
 mod sso_client;
 mod storage;
@@ -99,8 +101,16 @@ async fn main() -> Result<(), Error> {
     refuse_single_on_tenant_db(&pool).await;
     tenancy::pubsub::start_pg_notify_loop();
     schedule_jobs(pool.clone());
-    db::models::TwoFactor::migrate_u2f_to_webauthn(&pool.get().await.unwrap()).await.unwrap();
-    db::models::TwoFactor::migrate_credential_to_passkey(&pool.get().await.unwrap()).await.unwrap();
+    if let Err(e) = db::models::TwoFactor::migrate_u2f_to_webauthn(&pool.get().await.unwrap()).await {
+        error!("Could not migrate U2F two-factor entries: {e:?}");
+    }
+    if let Err(e) = db::models::TwoFactor::migrate_credential_to_passkey(&pool.get().await.unwrap()).await {
+        error!("Could not migrate WebAuthn two-factor entries: {e:?}");
+    }
+    // Old-format rows stay readable, so a failure here is logged and does not stop startup
+    if let Err(e) = db::models::upgrade_legacy_secrets(&pool.get().await.unwrap()).await {
+        error!("Could not upgrade stored secrets: {e:?}");
+    }
 
     let extra_debug = matches!(level, log::LevelFilter::Trace | log::LevelFilter::Debug);
     launch_rocket(pool, extra_debug).await // Blocks until program termination.
