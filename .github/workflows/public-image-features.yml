@@ -6,7 +6,11 @@ concurrency:
   cancel-in-progress: true
 
 # No path filter: any change to Cargo.toml, docker/ or a publishing workflow must be checked.
-on: [ push, pull_request, merge_group ]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
 
 defaults:
   run:

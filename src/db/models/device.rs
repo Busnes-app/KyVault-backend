@@ -146,19 +146,43 @@ impl DeviceWithAuthRequest {
 
 /// Database methods
 impl Device {
+    /// The database only holds the hash of a refresh token. A device that was just created or logged
+    /// in keeps the token in memory (`refresh_token`) to build its JWT; one loaded from the database
+    /// holds the stored form and cannot.
+    pub fn stored_refresh_token(&self) -> String {
+        crypto::hash_token(&self.refresh_token)
+    }
+
+    /// Stored values a presented or in-memory token may match: its hash, and the token itself for a
+    /// row from before hashing that has not been upgraded yet.
+    fn refresh_token_matches(token: &str) -> Vec<String> {
+        if crypto::is_hashed(token) {
+            vec![token.to_owned()]
+        } else {
+            vec![crypto::hash_token(token), token.to_owned()]
+        }
+    }
+
     pub async fn save(&mut self, update_time: bool, conn: &DbConn) -> EmptyResult {
         if update_time {
             self.updated_at = Utc::now().naive_utc();
         }
+        let stored = self.stored_refresh_token();
+        let in_memory = std::mem::replace(&mut self.refresh_token, stored);
+        let saved = self.save_stored(conn).await;
+        self.refresh_token = in_memory;
+        saved
+    }
 
+    async fn save_stored(&self, conn: &DbConn) -> EmptyResult {
         db_run! { conn:
             mysql {
                 crate::util::retry(||
                     diesel::insert_into(devices::table)
-                        .values(&*self)
+                        .values(self)
                         .on_conflict(diesel::dsl::DuplicatedKeys)
                         .do_update()
-                        .set(&*self)
+                        .set(self)
                         .execute(conn),
                     10,
                 ).map_res("Error saving device")
@@ -166,10 +190,10 @@ impl Device {
             postgresql, sqlite {
                 crate::util::retry(||
                     diesel::insert_into(devices::table)
-                        .values(&*self)
+                        .values(self)
                         .on_conflict((devices::uuid, devices::user_uuid))
                         .do_update()
-                        .set(&*self)
+                        .set(self)
                         .execute(conn),
                     10,
                 ).map_res("Error saving device")
@@ -196,8 +220,11 @@ impl Device {
         max_authority_age_secs: i64,
     ) -> ApiResult<(Self, User)> {
         conn.transaction(|conn| {
+            if crypto::is_hashed(device_token) {
+                err!("Invalid refresh token");
+            }
             let Some((device_uuid, user_uuid)): Option<(DeviceId, UserId)> = devices::table
-                .filter(devices::refresh_token.eq(device_token))
+                .filter(devices::refresh_token.eq_any(Self::refresh_token_matches(device_token)))
                 .select((devices::uuid, devices::user_uuid))
                 .first(conn)
                 .optional()
@@ -233,16 +260,16 @@ impl Device {
                 devices::table
                     .filter(devices::uuid.eq(&device_uuid))
                     .filter(devices::user_uuid.eq(&user_uuid))
-                    .filter(devices::refresh_token.eq(device_token)),
+                    .filter(devices::refresh_token.eq_any(Self::refresh_token_matches(device_token))),
             )
-            .set(devices::updated_at.eq(now))
+            .set((devices::updated_at.eq(now), devices::refresh_token.eq(crypto::hash_token(device_token))))
             .execute(conn)
             .map_res("Error updating device")?;
             if updated == 0 {
                 err!("Invalid refresh token");
             }
 
-            let Some(device) = devices::table
+            let Some(mut device) = devices::table
                 .filter(devices::uuid.eq(&device_uuid))
                 .filter(devices::user_uuid.eq(&user_uuid))
                 .first::<Self>(conn)
@@ -251,6 +278,8 @@ impl Device {
             else {
                 err!("Invalid refresh token");
             };
+            // The caller builds the new JWT from the token the client presented
+            device_token.clone_into(&mut device.refresh_token);
             Ok((device, user))
         })
     }
@@ -325,47 +354,56 @@ impl Device {
         .await
     }
 
-    /// Touches `updated_at` (and optionally persists `twofactor_remember`) for an existing
-    /// device only if its `refresh_token` is still unchanged. Never overwrites `refresh_token`
-    /// and never resurrects a deleted device.
+    /// Gives the device a new refresh token for this login and returns the value it replaces. The new
+    /// token is only in memory (for the JWT) until `touch_authenticated` stores its hash, because a
+    /// stored hash cannot be turned back into a token to reissue.
+    pub fn rotate_refresh_token(&mut self) -> String {
+        std::mem::replace(&mut self.refresh_token, Self::generate_refresh_token())
+    }
+
+    /// Touches `updated_at` (and optionally persists `twofactor_remember`) and stores this device's
+    /// refresh token, only if the stored one is still `expected` (what the login loaded). Never
+    /// resurrects a deleted device.
     pub fn touch_authenticated_tx(
         conn: &mut DbConnInner,
         device: &Self,
         now: NaiveDateTime,
         update_twofactor_remember: bool,
+        expected: &str,
     ) -> EmptyResult {
+        let target = devices::table
+            .filter(devices::uuid.eq(&device.uuid))
+            .filter(devices::user_uuid.eq(&device.user_uuid))
+            .filter(devices::refresh_token.eq_any(Self::refresh_token_matches(expected)));
+        let stored = device.stored_refresh_token();
         let updated: usize = if update_twofactor_remember {
-            diesel::update(
-                devices::table
-                    .filter(devices::uuid.eq(&device.uuid))
-                    .filter(devices::user_uuid.eq(&device.user_uuid))
-                    .filter(devices::refresh_token.eq(&device.refresh_token)),
-            )
-            .set((devices::updated_at.eq(now), devices::twofactor_remember.eq(&device.twofactor_remember)))
-            .execute(conn)
-            .map_res("Error saving device")?
+            diesel::update(target)
+                .set((
+                    devices::updated_at.eq(now),
+                    devices::refresh_token.eq(stored),
+                    devices::twofactor_remember.eq(&device.twofactor_remember),
+                ))
+                .execute(conn)
         } else {
-            diesel::update(
-                devices::table
-                    .filter(devices::uuid.eq(&device.uuid))
-                    .filter(devices::user_uuid.eq(&device.user_uuid))
-                    .filter(devices::refresh_token.eq(&device.refresh_token)),
-            )
-            .set(devices::updated_at.eq(now))
-            .execute(conn)
-            .map_res("Error saving device")?
-        };
+            diesel::update(target).set((devices::updated_at.eq(now), devices::refresh_token.eq(stored))).execute(conn)
+        }
+        .map_res("Error saving device")?;
         if updated == 0 {
             err_code!("Device session was revoked during login", 401);
         }
         Ok(())
     }
 
-    pub async fn touch_authenticated(&mut self, update_twofactor_remember: bool, conn: &DbConn) -> EmptyResult {
+    pub async fn touch_authenticated(
+        &mut self,
+        update_twofactor_remember: bool,
+        expected: &str,
+        conn: &DbConn,
+    ) -> EmptyResult {
         let now = Utc::now().naive_utc();
         self.updated_at = now;
         let device = &*self;
-        conn.run(move |conn| Self::touch_authenticated_tx(conn, device, now, update_twofactor_remember)).await
+        conn.run(move |conn| Self::touch_authenticated_tx(conn, device, now, update_twofactor_remember, expected)).await
     }
 
     /// Updates only `push_token` and `updated_at` without touching `refresh_token` or
@@ -489,7 +527,12 @@ impl Device {
         .await
     }
     pub async fn find_by_refresh_token(refresh_token: &str, conn: &DbConn) -> Option<Self> {
-        conn.run(move |conn| devices::table.filter(devices::refresh_token.eq(refresh_token)).first::<Self>(conn).ok())
+        let matches = if crypto::is_hashed(refresh_token) {
+            vec![]
+        } else {
+            Self::refresh_token_matches(refresh_token)
+        };
+        conn.run(move |conn| devices::table.filter(devices::refresh_token.eq_any(matches)).first::<Self>(conn).ok())
             .await
     }
 
@@ -543,7 +586,7 @@ impl Device {
                     devices::table.filter(devices::uuid.eq(&device_uuid)).filter(devices::user_uuid.eq(&user_uuid)),
                 )
                 .set((
-                    devices::refresh_token.eq(Self::generate_refresh_token()),
+                    devices::refresh_token.eq(crypto::hash_token(&Self::generate_refresh_token())),
                     devices::twofactor_remember.eq::<Option<String>>(None),
                 ))
                 .execute(conn)
@@ -723,7 +766,7 @@ pub fn delete_devices_with_tombstones(
             }
             let rows: Vec<(String, String)> = of().select((devices::user_uuid, devices::refresh_token)).load(conn)?;
             for (user, token) in rows {
-                let hash = crypto::sha256_hex(token.as_bytes());
+                let hash = crypto::token_sha256_hex(&token);
                 if device_revocations::table.find(&hash).count().get_result::<i64>(conn)? == 0 {
                     diesel::insert_into(device_revocations::table)
                         .values((

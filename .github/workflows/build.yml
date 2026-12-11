@@ -5,9 +5,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Every push runs: publish-main.yml publishes an image for each main commit this passes.
+# Every push to main runs: publish-main.yml publishes an image for each main commit this passes.
 on:
   push:
+    branches: [main]
   pull_request:
   merge_group:
     types: [checks_requested]

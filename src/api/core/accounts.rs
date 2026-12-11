@@ -1716,7 +1716,7 @@ async fn update_api_key(data: Json<PasswordOrOtpData>, rotate: bool, headers: He
 
     if rotate || user.api_key.is_none() {
         let expected_stamp = user.security_stamp.clone();
-        user.api_key = Some(crypto::generate_api_key());
+        user.set_api_key(&crypto::generate_api_key());
         user.update_active(
             &expected_stamp,
             UserPatch {
@@ -1729,7 +1729,7 @@ async fn update_api_key(data: Json<PasswordOrOtpData>, rotate: bool, headers: He
     }
 
     Ok(Json(json!({
-      "apiKey": user.api_key,
+      "apiKey": user.api_key(),
       "revisionDate": format_date(&user.updated_at),
       "object": "apiKey",
     })))

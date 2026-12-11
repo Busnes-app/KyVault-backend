@@ -231,7 +231,7 @@ fn rotate_devices(conn: &mut DbConnInner, keys: Vec<(String, String)>) -> QueryR
     for (device, user) in keys {
         diesel::update(devices::table.filter(devices::uuid.eq(device)).filter(devices::user_uuid.eq(user)))
             .set((
-                devices::refresh_token.eq(Device::generate_refresh_token()),
+                devices::refresh_token.eq(crate::crypto::hash_token(&Device::generate_refresh_token())),
                 devices::twofactor_remember.eq(None::<String>),
             ))
             .execute(conn)?;
@@ -4149,6 +4149,12 @@ mod tombstone_tests {
             let tid = tenant(c, TENANT_STATUS_ACTIVE);
             let devs = [get_uuid(), get_uuid()];
             let uid = user(c, &tid, &[&devs[0], &devs[1]]);
+            // Store devs[0] in #33's hashed refresh_token format while devs[1] stays legacy plaintext,
+            // proving delete_devices_with_tombstones never double-hashes stored refresh tokens.
+            diesel::update(devices::table.filter(devices::uuid.eq(&devs[0])).filter(devices::user_uuid.eq(&uid)))
+                .set(devices::refresh_token.eq(crate::crypto::hash_token(&format!("rt-{}-{uid}", devs[0]))))
+                .execute(c)
+                .unwrap();
             let plain = Err(json!({"error": "invalid_grant"}));
             assert_eq!(grant(c, &signed("never-existed", &uid, &tid), true), plain, "unknown token");
 
@@ -4158,7 +4164,8 @@ mod tombstone_tests {
             })
             .unwrap();
             let token = signed(&devs[0], &uid, &tid);
-            assert_eq!(grant(c, &token, true), revoked());
+            assert_eq!(grant(c, &token, true), revoked(), "hashed device token: V5");
+            assert_eq!(grant(c, &signed(&devs[1], &uid, &tid), true), revoked(), "legacy plaintext device token: V5");
             assert_eq!(grant(c, &token, false), plain, "single-tenant answers as before");
 
             // Signature first: a forged or unsigned token for a removed device learns nothing.

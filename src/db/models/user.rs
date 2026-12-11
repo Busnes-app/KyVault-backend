@@ -290,16 +290,29 @@ impl User {
         self.email.trim().to_lowercase()
     }
 
+    /// `totp_recover` and `api_key` hold sealed values (bound to this user), or plaintext on a row not yet upgraded.
+    pub fn recovery_code(&self) -> Option<String> {
+        self.totp_recover.as_deref().and_then(|v| crypto::open("users", "totp_recover", &self.uuid, v))
+    }
+
+    pub fn set_recovery_code(&mut self, code: &str) {
+        self.totp_recover = Some(crypto::seal("users", "totp_recover", &self.uuid, code));
+    }
+
+    pub fn api_key(&self) -> Option<String> {
+        self.api_key.as_deref().and_then(|v| crypto::open("users", "api_key", &self.uuid, v))
+    }
+
+    pub fn set_api_key(&mut self, key: &str) {
+        self.api_key = Some(crypto::seal("users", "api_key", &self.uuid, key));
+    }
+
     pub fn check_valid_recovery_code(&self, recovery_code: &str) -> bool {
-        if let Some(ref totp_recover) = self.totp_recover {
-            crypto::ct_eq(recovery_code, totp_recover.to_lowercase())
-        } else {
-            false
-        }
+        self.recovery_code().is_some_and(|code| crypto::ct_eq(recovery_code, code.to_lowercase()))
     }
 
     pub fn check_valid_api_key(&self, key: &str) -> bool {
-        matches!(self.api_key, Some(ref api_key) if crypto::ct_eq(api_key, key))
+        self.api_key().is_some_and(|api_key| crypto::ct_eq(api_key, key))
     }
 
     /// Set the password hash generated
