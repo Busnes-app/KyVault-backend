@@ -133,10 +133,14 @@ mod db_suite {
     use diesel::prelude::*;
 
     use crate::{
+        api::core::two_factor::webauthn::{U2FRegistration, WebauthnRegistration},
         crypto,
         db::{
-            DbConnInner,
-            models::{Device, OrganizationApiKey, User, upgrade_legacy_secrets_tx as upgrade_tx},
+            DbConn, DbConnInner,
+            models::{
+                Device, OrganizationApiKey, OrganizationId, TwoFactor, TwoFactorType, User, UserId,
+                upgrade_legacy_secrets, upgrade_legacy_secrets_tx as upgrade_tx,
+            },
             schema::{devices, organization_api_key, organizations, twofactor, users},
         },
     };
@@ -441,6 +445,236 @@ mod db_suite {
         assert_eq!(crypto::open("twofactor", "data", &tf_id, &stored).as_deref(), Some(large_plain.as_str()));
         (tf_id, large_plain)
     }
+
+    fn valid_u2f_json(name: &str) -> String {
+        let mut pub_key = vec![4u8];
+        pub_key.extend(std::iter::repeat_n(0x11u8, 32));
+        pub_key.extend(std::iter::repeat_n(0x22u8, 32));
+        serde_json::json!([{
+            "id": 1,
+            "name": name,
+            "reg": {
+                "keyHandle": [1, 2, 3, 4],
+                "pubKey": pub_key,
+                "attestationCert": null,
+                "deviceName": null
+            },
+            "counter": 0,
+            "compromised": false,
+            "migrated": null
+        }])
+        .to_string()
+    }
+
+    fn tamper_sealed(sealed: &str) -> String {
+        let mut bytes = sealed.as_bytes().to_vec();
+        let last = bytes.len() - 1;
+        bytes[last] = if bytes[last] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn insert_twofactor_row(c: &mut DbConnInner, tf_id: &str, uid: &str, atype: TwoFactorType, data: &str) {
+        diesel::insert_into(twofactor::table)
+            .values((
+                twofactor::uuid.eq(tf_id),
+                twofactor::user_uuid.eq(uid),
+                twofactor::atype.eq(atype as i32),
+                twofactor::enabled.eq(true),
+                twofactor::data.eq(data),
+                twofactor::last_used.eq(0_i64),
+            ))
+            .execute(c)
+            .unwrap();
+    }
+
+    pub async fn startup_migrations_skip_unopenable_and_corrupt_sealed_rows(conn: &DbConn) {
+        let u1_tf_u2f = test_uuid(910);
+        let u2_tf_u2f = test_uuid(920);
+        let u3_tf_u2f = test_uuid(930);
+        let u3_tf_wa = test_uuid(931);
+        let u4_tf_u2f = test_uuid(940);
+        let u4_tf_wa = test_uuid(941);
+        let u5_tf_u2f = test_uuid(950);
+
+        let u1_bad_u2f = tamper_sealed(&crypto::seal("twofactor", "data", &u1_tf_u2f, &valid_u2f_json("Bad U2F")));
+        let u2_good_u2f = crypto::seal("twofactor", "data", &u2_tf_u2f, &valid_u2f_json("Good U2F"));
+        let u3_corrupt_u2f = crypto::seal("twofactor", "data", &u3_tf_u2f, "{not valid u2f json");
+        let u3_bad_wa = tamper_sealed(&crypto::seal("twofactor", "data", &u3_tf_wa, "[]"));
+        let u4_good_u2f = crypto::seal("twofactor", "data", &u4_tf_u2f, &valid_u2f_json("Blocked By Existing WA"));
+        let u4_bad_wa = tamper_sealed(&crypto::seal("twofactor", "data", &u4_tf_wa, "[]"));
+        let u5_bad_pubkey_u2f = crypto::seal(
+            "twofactor",
+            "data",
+            &u5_tf_u2f,
+            &serde_json::json!([{
+                "id": 1,
+                "name": "Short PubKey",
+                "reg": {
+                    "keyHandle": [1, 2],
+                    "pubKey": [4, 1, 2],
+                    "attestationCert": null,
+                    "deviceName": null
+                },
+                "counter": 0,
+                "compromised": false,
+                "migrated": null
+            }])
+            .to_string(),
+        );
+
+        let org1 = test_uuid(960);
+        let key1 = test_uuid(961);
+        let bad_org_key = tamper_sealed(&crypto::seal("organization_api_key", "api_key", &key1, "ORGSECRET"));
+
+        let (u1, u2, u3, u4, u5, u1_bad_u2f_check, u3_bad_wa_check, u4_bad_wa_check) = {
+            let u1_bad_u2f_c = u1_bad_u2f.clone();
+            let u3_bad_wa_c = u3_bad_wa.clone();
+            let u4_bad_wa_c = u4_bad_wa.clone();
+            let org1_c = org1.clone();
+            let key1_c = key1.clone();
+            let u1_tf_u2f_c = u1_tf_u2f.clone();
+            let u2_tf_u2f_c = u2_tf_u2f.clone();
+            let u3_tf_u2f_c = u3_tf_u2f.clone();
+            let u3_tf_wa_c = u3_tf_wa.clone();
+            let u4_tf_u2f_c = u4_tf_u2f.clone();
+            let u4_tf_wa_c = u4_tf_wa.clone();
+            let u5_tf_u2f_c = u5_tf_u2f.clone();
+            conn.run(move |c| {
+                // User 1: unopenable U2F, unopenable recovery code + API key, plus a valid TOTP authenticator
+                let u1_id = test_uuid(91 * 10 + 1);
+                let bad_rec = tamper_sealed(&crypto::seal("users", "totp_recover", &u1_id, "RECOVER1"));
+                let bad_api = tamper_sealed(&crypto::seal("users", "api_key", &u1_id, "APIKEY1"));
+                let (u1, _, u1_totp_tf) = seed_user(c, 91, &bad_rec, &bad_api, "JBSWY3DPEHPK3PXP");
+                assert_eq!(u1, u1_id);
+                let sealed_totp = crypto::seal("twofactor", "data", &u1_totp_tf, "JBSWY3DPEHPK3PXP");
+                diesel::update(twofactor::table.find(&u1_totp_tf))
+                    .set(twofactor::data.eq(sealed_totp))
+                    .execute(c)
+                    .unwrap();
+                insert_twofactor_row(c, &u1_tf_u2f_c, &u1, TwoFactorType::U2f, &u1_bad_u2f);
+
+                // User 2: valid sealed unmigrated U2F row (must still migrate cleanly)
+                let (u2, _, _) = seed_user(c, 92, "PLAINREC2", "PLAINAPI2", "TOTP2");
+                insert_twofactor_row(c, &u2_tf_u2f_c, &u2, TwoFactorType::U2f, &u2_good_u2f);
+
+                // User 3: openable corrupt-JSON U2F row + unopenable WebAuthn row
+                let (u3, _, _) = seed_user(c, 93, "PLAINREC3", "PLAINAPI3", "TOTP3");
+                insert_twofactor_row(c, &u3_tf_u2f_c, &u3, TwoFactorType::U2f, &u3_corrupt_u2f);
+                insert_twofactor_row(c, &u3_tf_wa_c, &u3, TwoFactorType::Webauthn, &u3_bad_wa);
+
+                // User 4: valid U2F row + existing unopenable WebAuthn row (must not overwrite existing WebAuthn)
+                let (u4, _, _) = seed_user(c, 94, "PLAINREC4", "PLAINAPI4", "TOTP4");
+                insert_twofactor_row(c, &u4_tf_u2f_c, &u4, TwoFactorType::U2f, &u4_good_u2f);
+                insert_twofactor_row(c, &u4_tf_wa_c, &u4, TwoFactorType::Webauthn, &u4_bad_wa);
+
+                // User 5: U2F row with truncated pub_key (must not panic)
+                let (u5, _, _) = seed_user(c, 95, "PLAINREC5", "PLAINAPI5", "TOTP5");
+                insert_twofactor_row(c, &u5_tf_u2f_c, &u5, TwoFactorType::U2f, &u5_bad_pubkey_u2f);
+
+                // Org 1: unopenable sealed org API key
+                seed_org_api_key(c, &org1_c, &key1_c, &bad_org_key);
+
+                (u1, u2, u3, u4, u5, u1_bad_u2f_c, u3_bad_wa_c, u4_bad_wa_c)
+            })
+            .await
+        };
+
+        // Run the full startup migration sequence; none of the bad rows may abort startup.
+        TwoFactor::migrate_u2f_to_webauthn(conn).await.unwrap();
+        TwoFactor::migrate_credential_to_passkey(conn).await.unwrap();
+        upgrade_legacy_secrets(conn).await.unwrap();
+
+        // User 1: unopenable U2F row is disabled with ciphertext preserved; valid TOTP stays working.
+        let (u1_u2f_enabled, u1_u2f_stored): (bool, String) = conn
+            .run({
+                let id = u1_tf_u2f.clone();
+                move |c| twofactor::table.find(&id).select((twofactor::enabled, twofactor::data)).first(c).unwrap()
+            })
+            .await;
+        assert!(!u1_u2f_enabled, "unopenable U2F row must be disabled");
+        assert_eq!(u1_u2f_stored, u1_bad_u2f_check, "unopenable ciphertext must not be overwritten");
+        assert!(TwoFactor::find_by_user_and_type(&UserId::from(u1.clone()), TwoFactorType::U2f, conn).await.is_none());
+        assert!(
+            TwoFactor::find_by_user_and_type(&UserId::from(u1.clone()), TwoFactorType::Webauthn, conn).await.is_none()
+        );
+        let u1_totp = TwoFactor::find_by_user_and_type(&UserId::from(u1.clone()), TwoFactorType::Authenticator, conn)
+            .await
+            .expect("valid authenticator must remain usable");
+        assert!(u1_totp.enabled && u1_totp.data == "JBSWY3DPEHPK3PXP");
+        let u1_model = User::find_by_uuid(&UserId::from(u1.clone()), conn).await.unwrap();
+        assert_eq!(u1_model.api_key(), None);
+        assert_eq!(u1_model.recovery_code(), None);
+
+        // User 2: valid U2F row still migrated to WebAuthn and legacy plaintext secrets were upgraded.
+        let u2_wa = TwoFactor::find_by_user_and_type(&UserId::from(u2.clone()), TwoFactorType::Webauthn, conn)
+            .await
+            .expect("valid U2F row must migrate to WebAuthn");
+        let u2_wa_regs: Vec<WebauthnRegistration> = serde_json::from_str(&u2_wa.data).unwrap();
+        assert_eq!(u2_wa_regs.len(), 1);
+        assert!(u2_wa_regs[0].migrated && u2_wa_regs[0].name == "Good U2F");
+        let u2_u2f = TwoFactor::find_by_user_and_type(&UserId::from(u2.clone()), TwoFactorType::U2f, conn)
+            .await
+            .expect("migrated U2F row remains readable");
+        let u2_u2f_regs: Vec<U2FRegistration> = serde_json::from_str(&u2_u2f.data).unwrap();
+        assert_eq!(u2_u2f_regs[0].migrated, Some(true));
+        let u2_model = User::find_by_uuid(&UserId::from(u2.clone()), conn).await.unwrap();
+        assert_eq!(u2_model.api_key().as_deref(), Some("PLAINAPI2"));
+        assert_eq!(u2_model.recovery_code().as_deref(), Some("PLAINREC2"));
+
+        // User 3: corrupt U2F row disabled; unopenable WebAuthn row untouched and fails closed on load.
+        let u3_u2f_enabled: bool = conn
+            .run({
+                let id = u3_tf_u2f.clone();
+                move |c| twofactor::table.find(&id).select(twofactor::enabled).first(c).unwrap()
+            })
+            .await;
+        assert!(!u3_u2f_enabled, "corrupt U2F row must be disabled");
+        let u3_wa_stored: String = conn
+            .run({
+                let id = u3_tf_wa.clone();
+                move |c| twofactor::table.find(&id).select(twofactor::data).first(c).unwrap()
+            })
+            .await;
+        assert_eq!(u3_wa_stored, u3_bad_wa_check);
+        assert!(
+            TwoFactor::find_by_user_and_type(&UserId::from(u3.clone()), TwoFactorType::Webauthn, conn).await.is_none()
+        );
+        let u3_factors = TwoFactor::find_by_user(&UserId::from(u3.clone()), conn).await;
+        let u3_wa_loaded = u3_factors.iter().find(|tf| tf.atype == TwoFactorType::Webauthn as i32).unwrap();
+        assert!(!u3_wa_loaded.enabled && u3_wa_loaded.data.is_empty());
+
+        // User 4: existing unopenable WebAuthn row was not clobbered by U2F migration.
+        let u4_wa_stored: String = conn
+            .run({
+                let id = u4_tf_wa.clone();
+                move |c| twofactor::table.find(&id).select(twofactor::data).first(c).unwrap()
+            })
+            .await;
+        assert_eq!(u4_wa_stored, u4_bad_wa_check);
+        assert!(
+            TwoFactor::find_by_user_and_type(&UserId::from(u4.clone()), TwoFactorType::Webauthn, conn).await.is_none()
+        );
+
+        // User 5: invalid pub_key U2F row was disabled instead of panicking.
+        let u5_u2f_enabled: bool = conn
+            .run({
+                let id = u5_tf_u2f.clone();
+                move |c| twofactor::table.find(&id).select(twofactor::enabled).first(c).unwrap()
+            })
+            .await;
+        assert!(!u5_u2f_enabled, "invalid pub_key U2F row must be disabled");
+        assert!(
+            TwoFactor::find_by_user_and_type(&UserId::from(u5.clone()), TwoFactorType::Webauthn, conn).await.is_none()
+        );
+
+        // Org 1: unopenable org API key fails closed without affecting startup.
+        let org1_key = OrganizationApiKey::find_by_org_uuid(&OrganizationId::from(org1), conn).await.unwrap();
+        assert_eq!(org1_key.api_key(), None);
+    }
 }
 
 #[cfg(any(postgresql, mysql))]
@@ -462,7 +696,7 @@ mod sqlite_stored_secret_tests {
     use diesel::RunQueryDsl;
 
     use super::db_suite;
-    use crate::db::{test_sqlite_conn, test_sqlite_conn_at};
+    use crate::db::{test_sqlite_conn, test_sqlite_conn_at, test_sqlite_pool};
 
     #[test]
     fn upgrade_seals_old_rows_and_is_idempotent() {
@@ -511,6 +745,13 @@ mod sqlite_stored_secret_tests {
     #[test]
     fn near_limit_twofactor_data_seals_and_opens() {
         db_suite::near_limit_twofactor_data_seals_and_opens(&mut test_sqlite_conn());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_migrations_skip_unopenable_and_corrupt_sealed_rows() {
+        let pool = test_sqlite_pool().await;
+        let conn = pool.get_test().await;
+        db_suite::startup_migrations_skip_unopenable_and_corrupt_sealed_rows(&conn).await;
     }
 }
 
@@ -567,6 +808,17 @@ mod postgresql_stored_secret_tests {
         with_pg(|db| {
             db_suite::near_limit_twofactor_data_seals_and_opens(&mut db.connect());
         });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_migrations_skip_unopenable_and_corrupt_sealed_rows() {
+        let Some(dsn) = external_test_dsn("KY_TEST_POSTGRES_DSN") else {
+            return;
+        };
+        let db = TestPgDb::create(&dsn);
+        let pool = db.pool();
+        let conn = pool.get_test().await;
+        db_suite::startup_migrations_skip_unopenable_and_corrupt_sealed_rows(&conn).await;
     }
 }
 
@@ -635,6 +887,17 @@ mod mysql_stored_secret_tests {
 
             db.run_pending_migrations().expect("reapply twofactor.data widening migration");
         });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_migrations_skip_unopenable_and_corrupt_sealed_rows() {
+        let Some(dsn) = external_test_dsn("KY_TEST_MYSQL_DSN") else {
+            return;
+        };
+        let db = TestMysqlDb::create(&dsn);
+        let pool = db.pool();
+        let conn = pool.get_test().await;
+        db_suite::startup_migrations_skip_unopenable_and_corrupt_sealed_rows(&conn).await;
     }
 }
 

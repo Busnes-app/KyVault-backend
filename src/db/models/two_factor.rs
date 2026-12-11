@@ -98,11 +98,26 @@ impl TwoFactor {
         if let Some(data) = crypto::open("twofactor", "data", &self.uuid.0, &self.data) {
             self.data = data;
         } else {
-            error!("Two-factor row {} could not be opened; it is disabled", self.uuid.0);
+            error!("Two-factor row {} for user {} could not be opened; it is disabled", self.uuid.0, self.user_uuid);
             self.data = String::new();
             self.enabled = false;
         }
         self
+    }
+
+    async fn disable_unusable_row(uuid: &TwoFactorId, user_uuid: &UserId, conn: &DbConn) {
+        let uuid_db = uuid.clone();
+        if conn
+            .run(move |conn| {
+                diesel::update(twofactor::table.filter(twofactor::uuid.eq(&uuid_db)))
+                    .set(twofactor::enabled.eq(false))
+                    .execute(conn)
+            })
+            .await
+            .is_err()
+        {
+            error!("Could not disable unusable two-factor row {} for user {}", uuid.0, user_uuid);
+        }
     }
 
     pub(crate) fn is_unopenable(&self) -> bool {
@@ -195,7 +210,7 @@ impl TwoFactor {
     }
 
     pub async fn migrate_u2f_to_webauthn(conn: &DbConn) -> EmptyResult {
-        use crate::api::core::two_factor::webauthn::{U2FRegistration, get_webauthn_registrations};
+        use crate::api::core::two_factor::webauthn::U2FRegistration;
         use webauthn_rs::prelude::{COSEEC2Key, COSEKey, COSEKeyType, ECDSACurve};
         use webauthn_rs_proto::{COSEAlgorithm, UserVerificationPolicy};
 
@@ -204,29 +219,87 @@ impl TwoFactor {
                 twofactor::table
                     .filter(twofactor::atype.eq(TwoFactorType::U2f as i32))
                     .load::<Self>(conn)
-                    .expect("Error loading twofactor")
+                    .map_res("Error loading U2F twofactor")
             })
-            .await
-            .into_iter()
-            .map(Self::opened);
+            .await?;
 
         for mut u2f in u2f_factors {
-            let mut regs: Vec<U2FRegistration> = serde_json::from_str(&u2f.data)?;
+            let Some(data) = crypto::open("twofactor", "data", &u2f.uuid.0, &u2f.data) else {
+                error!(
+                    "Skipping U2F migration for two-factor row {} (user {}): sealed data could not be opened; disabling provider",
+                    u2f.uuid.0, u2f.user_uuid
+                );
+                if u2f.enabled {
+                    Self::disable_unusable_row(&u2f.uuid, &u2f.user_uuid, conn).await;
+                }
+                continue;
+            };
+
+            let Ok(mut regs) = serde_json::from_str::<Vec<U2FRegistration>>(&data) else {
+                error!(
+                    "Skipping U2F migration for two-factor row {} (user {}): U2F data could not be parsed; disabling provider",
+                    u2f.uuid.0, u2f.user_uuid
+                );
+                if u2f.enabled {
+                    Self::disable_unusable_row(&u2f.uuid, &u2f.user_uuid, conn).await;
+                }
+                continue;
+            };
             // If there are no registrations or they are migrated (we do the migration in batch so we can consider them all migrated when the first one is)
             if regs.is_empty() || regs[0].migrated == Some(true) {
                 continue;
             }
 
-            let (_, mut webauthn_regs) = get_webauthn_registrations(&u2f.user_uuid, conn).await?;
-
-            // If the user already has webauthn registrations saved, don't overwrite them
-            if !webauthn_regs.is_empty() {
+            let user_uuid = u2f.user_uuid.clone();
+            let Ok(existing_webauthn) = conn
+                .run(move |conn| {
+                    twofactor::table
+                        .filter(twofactor::user_uuid.eq(&user_uuid))
+                        .filter(twofactor::atype.eq(TwoFactorType::Webauthn as i32))
+                        .first::<Self>(conn)
+                        .optional()
+                        .map_res("Error loading WebAuthn twofactor")
+                })
+                .await
+            else {
+                error!(
+                    "Skipping U2F migration for two-factor row {} (user {}): could not inspect existing WebAuthn row",
+                    u2f.uuid.0, u2f.user_uuid
+                );
                 continue;
+            };
+
+            if let Some(wa) = existing_webauthn {
+                let Some(wa_data) = crypto::open("twofactor", "data", &wa.uuid.0, &wa.data) else {
+                    error!(
+                        "Skipping U2F migration for two-factor row {} (user {}): existing WebAuthn row {} could not be opened",
+                        u2f.uuid.0, u2f.user_uuid, wa.uuid.0
+                    );
+                    continue;
+                };
+                let Ok(existing_regs) = serde_json::from_str::<Vec<WebauthnRegistration>>(&wa_data) else {
+                    error!(
+                        "Skipping U2F migration for two-factor row {} (user {}): existing WebAuthn row {} could not be parsed",
+                        u2f.uuid.0, u2f.user_uuid, wa.uuid.0
+                    );
+                    continue;
+                };
+                // If the user already has webauthn registrations saved, don't overwrite them
+                if !existing_regs.is_empty() {
+                    continue;
+                }
             }
 
+            let mut webauthn_regs = Vec::with_capacity(regs.len());
+            let mut bad_pub_key = false;
             for reg in &mut regs {
-                let x: [u8; 32] = reg.reg.pub_key[1..33].try_into().unwrap();
-                let y: [u8; 32] = reg.reg.pub_key[33..65].try_into().unwrap();
+                let (Some(x), Some(y)) = (
+                    reg.reg.pub_key.get(1..33).and_then(|s| <[u8; 32]>::try_from(s).ok()),
+                    reg.reg.pub_key.get(33..65).and_then(|s| <[u8; 32]>::try_from(s).ok()),
+                ) else {
+                    bad_pub_key = true;
+                    break;
+                };
 
                 let key = COSEKey {
                     type_: COSEAlgorithm::ES256,
@@ -262,13 +335,42 @@ impl TwoFactor {
 
                 reg.migrated = Some(true);
             }
+            if bad_pub_key {
+                error!(
+                    "Skipping U2F migration for two-factor row {} (user {}): invalid U2F public key; disabling provider",
+                    u2f.uuid.0, u2f.user_uuid
+                );
+                if u2f.enabled {
+                    Self::disable_unusable_row(&u2f.uuid, &u2f.user_uuid, conn).await;
+                }
+                continue;
+            }
 
-            u2f.data = serde_json::to_string(&regs)?;
-            u2f.save(conn).await?;
+            let (Ok(u2f_json), Ok(webauthn_json)) =
+                (serde_json::to_string(&regs), serde_json::to_string(&webauthn_regs))
+            else {
+                error!(
+                    "Skipping U2F migration for two-factor row {} (user {}): serialization failed",
+                    u2f.uuid.0, u2f.user_uuid
+                );
+                continue;
+            };
 
-            TwoFactor::new(u2f.user_uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&webauthn_regs)?)
-                .save(conn)
-                .await?;
+            u2f.data = u2f_json;
+            if u2f.save(conn).await.is_err() {
+                error!(
+                    "Skipping U2F migration for two-factor row {} (user {}): failed to save updated U2F row",
+                    u2f.uuid.0, u2f.user_uuid
+                );
+                continue;
+            }
+
+            if TwoFactor::new(u2f.user_uuid.clone(), TwoFactorType::Webauthn, webauthn_json).save(conn).await.is_err() {
+                error!(
+                    "U2F migration for two-factor row {} (user {}): failed to save migrated WebAuthn row",
+                    u2f.uuid.0, u2f.user_uuid
+                );
+            }
         }
 
         Ok(())
@@ -280,24 +382,45 @@ impl TwoFactor {
                 twofactor::table
                     .filter(twofactor::atype.eq(TwoFactorType::Webauthn as i32))
                     .load::<Self>(conn)
-                    .expect("Error loading twofactor")
+                    .map_res("Error loading WebAuthn twofactor")
             })
-            .await
-            .into_iter()
-            .map(Self::opened);
+            .await?;
 
         for webauthn_factor in webauthn_factors {
+            let Some(data) = crypto::open("twofactor", "data", &webauthn_factor.uuid.0, &webauthn_factor.data) else {
+                error!(
+                    "Skipping WebAuthn passkey migration for two-factor row {} (user {}): sealed data could not be opened; provider remains disabled",
+                    webauthn_factor.uuid.0, webauthn_factor.user_uuid
+                );
+                continue;
+            };
+
             // assume that a failure to parse into the old struct, means that it was already converted
             // alternatively this could also be checked via an extra field in the db
-            let Ok(regs) = serde_json::from_str::<Vec<WebauthnRegistrationV3>>(&webauthn_factor.data) else {
+            let Ok(regs) = serde_json::from_str::<Vec<WebauthnRegistrationV3>>(&data) else {
                 continue;
             };
 
             let regs = regs.into_iter().map(Into::into).collect::<Vec<WebauthnRegistration>>();
 
-            TwoFactor::new(webauthn_factor.user_uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&regs)?)
+            let Ok(serialized) = serde_json::to_string(&regs) else {
+                error!(
+                    "Skipping WebAuthn passkey migration for two-factor row {} (user {}): serialization failed",
+                    webauthn_factor.uuid.0, webauthn_factor.user_uuid
+                );
+                continue;
+            };
+
+            if TwoFactor::new(webauthn_factor.user_uuid.clone(), TwoFactorType::Webauthn, serialized)
                 .save(conn)
-                .await?;
+                .await
+                .is_err()
+            {
+                error!(
+                    "Skipping WebAuthn passkey migration for two-factor row {} (user {}): failed to save migrated row",
+                    webauthn_factor.uuid.0, webauthn_factor.user_uuid
+                );
+            }
         }
 
         Ok(())
