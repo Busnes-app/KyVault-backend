@@ -3434,6 +3434,39 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_of_a_revision_a_rotation_removed_is_refused() {
+        use crate::db::models::{Cipher, HostedBatchExtras, RevisionMode};
+
+        let c = &mut test_sqlite_conn();
+        let served = cells();
+        active_tenant(c, "t1");
+        user(c, "u1", "t1", "sub1");
+        cipher(c, "c1", Some("u1"), None, "t1");
+        revision(c, "r1", "c1", "t1");
+        diesel::update(tenants::table.find("t1"))
+            .set((tenants::storage_ceiling_bytes.eq(1_000_000), tenants::storage_grant_expires_at.eq(Some(NOW + 300))))
+            .execute(c)
+            .unwrap();
+        let restore = |c: &mut DbConnInner, id: &str| {
+            let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
+            item.data = "restored".to_owned();
+            let extras = HostedBatchExtras {
+                revisions: RevisionMode::Always,
+                restore_of: Some(id),
+                ..Default::default()
+            };
+            Tenant::save_hosted_import_inner(c, "t1", &[item], &[], extras, 900, &served, 10, NOW)
+        };
+        // A rotation deleted the revision between the route's read and this write.
+        assert!(restore(c, "gone").is_err());
+        let kept: String = ciphers::table.find("c1").select(ciphers::data).first(c).unwrap();
+        assert_eq!(kept, "0123456789");
+        restore(c, "r1").unwrap();
+        let now: String = ciphers::table.find("c1").select(ciphers::data).first(c).unwrap();
+        assert_eq!(now, "restored");
+    }
+
+    #[test]
     fn revisions_made_within_one_second_keep_their_order() {
         use crate::db::models::{Cipher, HostedBatchExtras, REVISIONS_KEPT, RevisionMode};
 

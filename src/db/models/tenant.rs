@@ -934,6 +934,21 @@ impl Tenant {
                 err_code!("Tenant not found", 403);
             };
             validate_tenant_growth_tx(&tenant, served_cells, now_ts, max_authority_age_secs)?;
+            if let Some(id) = extras.restore_of {
+                // A key rotation or share deletes revisions under this lock, so one it removed
+                // cannot be written back.
+                let live: bool = diesel::select(diesel::dsl::exists(
+                    cipher_revisions::table
+                        .filter(cipher_revisions::id.eq(id))
+                        .filter(cipher_revisions::tenant_id.eq(tid))
+                        .filter(cipher_revisions::cipher_uuid.eq_any(ciphers.iter().map(|c| &c.uuid))),
+                ))
+                .get_result(conn)
+                .map_res("Error checking cipher revision")?;
+                if !live {
+                    err_code!("The revision was removed; reload the item's history", 409);
+                }
+            }
 
             // Validate tenant ownership of any staged folders/collections before writing anything.
             for folder in extras.folders {
@@ -1084,6 +1099,7 @@ impl Tenant {
         attachments: &[Attachment],
         links: &[(CipherId, CollectionId)],
         revisions: RevisionMode,
+        restore_of: Option<&str>,
         conn: &DbConn,
     ) -> EmptyResult {
         Self::save_hosted_import(
@@ -1093,6 +1109,7 @@ impl Tenant {
             HostedBatchExtras {
                 collection_links: links,
                 revisions,
+                restore_of,
                 ..Default::default()
             },
             conn,
@@ -1141,6 +1158,8 @@ pub struct HostedBatchExtras<'a> {
     pub folder_links: &'a [(CipherId, FolderId)],
     pub collection_links: &'a [(CipherId, CollectionId)],
     pub revisions: RevisionMode,
+    /// A restore of this revision: refused unless the revision still exists under the tenant lock.
+    pub restore_of: Option<&'a str>,
 }
 
 pub fn upsert_cipher_tx(conn: &mut DbConnInner, cipher: &Cipher) -> EmptyResult {

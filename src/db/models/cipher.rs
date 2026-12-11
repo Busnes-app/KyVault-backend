@@ -487,6 +487,7 @@ impl Cipher {
                 folder_links,
                 collection_links,
                 revisions: RevisionMode::default(),
+                restore_of: None,
             },
             conn,
         )
@@ -513,12 +514,12 @@ impl Cipher {
         collections: &[CollectionId],
         conn: &DbConn,
     ) -> EmptyResult {
-        self.save_inner(attachments, collections, RevisionMode::WhenDue, conn).await
+        self.save_inner(attachments, collections, RevisionMode::WhenDue, None, conn).await
     }
 
     /// Hosted restore of a revision: the ciphertext it replaces is kept even inside the spacing window.
-    pub async fn save_forcing_revision(&mut self, conn: &DbConn) -> EmptyResult {
-        self.save_inner(&[], &[], RevisionMode::Always, conn).await
+    pub async fn save_forcing_revision(&mut self, revision_id: &str, conn: &DbConn) -> EmptyResult {
+        self.save_inner(&[], &[], RevisionMode::Always, Some(revision_id), conn).await
     }
 
     /// Hosted share into an organization: older copies are under the user's key, which no longer
@@ -529,13 +530,13 @@ impl Cipher {
         collections: &[CollectionId],
         conn: &DbConn,
     ) -> EmptyResult {
-        self.save_inner(attachments, collections, RevisionMode::DropAll, conn).await
+        self.save_inner(attachments, collections, RevisionMode::DropAll, None, conn).await
     }
 
     /// Hosted key rotation: the new ciphertext replaces the old, and revisions under the old key go
     /// with it, in the same transaction and without needing room for a copy.
     pub async fn save_rotated(&mut self, attachments: &[Attachment], conn: &DbConn) -> EmptyResult {
-        self.save_inner(attachments, &[], RevisionMode::DropAll, conn).await
+        self.save_inner(attachments, &[], RevisionMode::DropAll, None, conn).await
     }
 
     async fn save_inner(
@@ -543,6 +544,7 @@ impl Cipher {
         attachments: &[Attachment],
         collections: &[CollectionId],
         revisions: RevisionMode,
+        restore_of: Option<&str>,
         conn: &DbConn,
     ) -> EmptyResult {
         self.updated_at = Utc::now().naive_utc();
@@ -558,6 +560,7 @@ impl Cipher {
                 attachments,
                 &links,
                 revisions,
+                restore_of,
                 conn,
             )
             .await?;

@@ -995,7 +995,7 @@ async fn restore_cipher_revision(
     cipher.data = revision.data;
     cipher.password_history = revision.password_history;
     cipher.key = revision.key;
-    cipher.save_forcing_revision(&conn).await?;
+    cipher.save_forcing_revision(&revision_id, &conn).await?;
     notify_cipher_saved(&cipher, UpdateType::SyncCipherUpdate, false, None, &headers, &conn, &nt).await;
     Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
 }
