@@ -27,7 +27,7 @@ use crate::{
     crypto,
     db::{
         DbConn, DbConnInner, DbPool,
-        models::{Device, OIDCAuthenticatedUser, SsoAuth, SsoUser, User},
+        models::{Device, OIDCAuthenticatedUser, SsoAuth, SsoUser, User, lock_tenant},
         schema::{device_revocations, sso_key_setup, sso_keyring_bindings, sso_stepup, user_keyrings, users},
     },
     error::{Error, MapResult},
@@ -456,19 +456,44 @@ struct WrapData {
     master_password_hash: String,
 }
 
-/// Insert-only, on the row whose master password the route just checked (`password_hash`).
-fn put_wrap_tx(
-    c: &mut DbConnInner,
-    uid: &str,
-    password_hash: &[u8],
-    envelope: &str,
-    now: NaiveDateTime,
-) -> EmptyResult {
+/// Rotation takes the tenant lock before the user lock, as hosted cipher writes do.
+pub(super) fn lock_key_rotation(c: &mut DbConnInner, user: &User) -> EmptyResult {
+    let tid = crate::tenancy::require_user_tenant(user)?;
+    if lock_tenant(c, tid)?.is_none() {
+        err_code!("Vault tenant not found", 403)
+    }
+    let account = users::table
+        .find(&user.uuid)
+        .filter(users::tenant_id.eq(tid))
+        .filter(users::enabled.eq(true))
+        .filter(users::security_stamp.eq(&user.security_stamp))
+        .select(users::uuid);
+    let locked = match c {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => account.for_update().first::<String>(pg).optional()?,
+        #[cfg(mysql)]
+        DbConnInner::Mysql(mysql) => account.for_update().first::<String>(mysql).optional()?,
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(sqlite) => account.first::<String>(sqlite).optional()?,
+    };
+    if locked.is_none() {
+        err_code!("The account changed; sign in again", 409)
+    }
+    if diesel::select(diesel::dsl::exists(user_keyrings::table.find(&user.uuid))).get_result::<bool>(c)? {
+        err_code!("Remove Krotri Account unlock before rotating your encryption key", 409)
+    }
+    Ok(())
+}
+
+/// Rotation changes the stamp even when it keeps the same master password.
+fn put_wrap_tx(c: &mut DbConnInner, user: &User, envelope: &str, now: NaiveDateTime) -> EmptyResult {
     write_tx(c, |c| {
         let same = diesel::update(
             users::table
-                .find(uid)
-                .filter(users::password_hash.eq(password_hash))
+                .find(&user.uuid)
+                .filter(users::enabled.eq(true))
+                .filter(users::security_stamp.eq(&user.security_stamp))
+                .filter(users::password_hash.eq(&user.password_hash))
                 .filter(users::akey.ne(""))
                 .filter(diesel::dsl::not(has_wrap!())),
         )
@@ -477,24 +502,26 @@ fn put_wrap_tx(
         if same != 1 {
             err_code!("This account already has a keyring wrap", 409)
         }
-        insert_wrap(c, uid, envelope)?;
+        insert_wrap(c, &user.uuid.to_string(), envelope)?;
         Ok(())
     })
 }
 
 /// Removes the wrap only while the account still has the master password the route checked.
-fn delete_wrap_tx(c: &mut DbConnInner, uid: &str, password_hash: &[u8], now: NaiveDateTime) -> EmptyResult {
+fn delete_wrap_tx(c: &mut DbConnInner, user: &User, now: NaiveDateTime) -> EmptyResult {
     write_tx(c, |c| {
         let same = diesel::update(
             users::table
-                .find(uid)
-                .filter(users::password_hash.eq(password_hash))
+                .find(&user.uuid)
+                .filter(users::enabled.eq(true))
+                .filter(users::security_stamp.eq(&user.security_stamp))
+                .filter(users::password_hash.eq(&user.password_hash))
                 .filter(users::password_hash.ne(Vec::<u8>::new()))
                 .filter(users::akey.ne("")),
         )
         .set(users::updated_at.eq(now))
         .execute(c)?;
-        if same != 1 || diesel::delete(user_keyrings::table.find(uid)).execute(c)? != 1 {
+        if same != 1 || diesel::delete(user_keyrings::table.find(&user.uuid)).execute(c)? != 1 {
             err_code!("No keyring wrap to remove, or no master password to keep", 400)
         }
         Ok(())
@@ -512,8 +539,7 @@ async fn put_wrap(_hosted: Hosted, data: Json<WrapData>, headers: Headers, conn:
     if !valid_envelope(&data.keyring_user_key, data.key_version) {
         err_code!("Invalid keyringUserKey", 400)
     }
-    let (uid, hash, n) = (user.uuid.to_string(), user.password_hash, now());
-    conn.run(move |c| put_wrap_tx(c, &uid, &hash, &data.keyring_user_key, n)).await?;
+    conn.run(move |c| put_wrap_tx(c, &user, &data.keyring_user_key, now())).await?;
     Ok(Json(json!({})))
 }
 
@@ -530,8 +556,7 @@ async fn delete_wrap(_hosted: Hosted, data: Json<PasswordData>, headers: Headers
     if !user.check_valid_password(&data.master_password_hash) {
         err_code!("Invalid master password", 400)
     }
-    let (uid, hash, n) = (user.uuid.to_string(), user.password_hash, now());
-    conn.run(move |c| delete_wrap_tx(c, &uid, &hash, n)).await?;
+    conn.run(move |c| delete_wrap_tx(c, &user, now())).await?;
     Ok(Json(json!({})))
 }
 
@@ -1233,7 +1258,8 @@ pub(crate) mod db_tests {
             grant(c, &d, &uid, now);
             initialize_hosted_account(c, &d, &uid, &keys(1), now).unwrap();
             // Keyring-only: no master password to remove the wrap with.
-            assert_eq!(code(delete_wrap_tx(c, &uid, &[], now)), Err(400));
+            let keyring_only = load(c, &uid);
+            assert_eq!(code(delete_wrap_tx(c, &keyring_only, now)), Err(400));
 
             let mut with_password = load(c, &uid);
             with_password.password_hash = vec![9u8; 32];
@@ -1248,12 +1274,61 @@ pub(crate) mod db_tests {
             assert_eq!(load(c, &uid).akey, "akey");
 
             // D5 then D3: remove with the password, add back insert-only.
-            assert_eq!(code(delete_wrap_tx(c, &uid, &[1u8], now)), Err(400), "wrong password row");
-            assert_eq!(code(delete_wrap_tx(c, &uid, &[9u8; 32], now)), Ok(()));
+            let mut wrong_password = load(c, &uid);
+            wrong_password.password_hash = vec![1u8];
+            assert_eq!(code(delete_wrap_tx(c, &wrong_password, now)), Err(400), "wrong password row");
+            assert_eq!(code(delete_wrap_tx(c, &with_password, now)), Ok(()));
             assert_eq!(wrap_of(c, &uid), None);
-            assert_eq!(code(put_wrap_tx(c, &uid, &[9u8; 32], &envelope(2), now)), Ok(()));
-            assert_eq!(code(put_wrap_tx(c, &uid, &[9u8; 32], &envelope(3), now)), Err(409));
+            assert_eq!(code(put_wrap_tx(c, &with_password, &envelope(2), now)), Ok(()));
+            assert_eq!(code(put_wrap_tx(c, &with_password, &envelope(3), now)), Err(409));
             assert_eq!(wrap_of(c, &uid), Some(envelope(2)));
+        }
+    }
+
+    #[test]
+    fn wrap_and_rotation_serialize_on_the_account() {
+        for db in TestDb::all() {
+            let c = &mut db.open();
+            let tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let uid = user(c, &tid, &[]);
+            diesel::update(users::table.find(&uid))
+                .set((users::password_hash.eq(vec![1u8]), users::akey.eq("old-key")))
+                .execute(c)
+                .unwrap();
+            let snapshot = load(c, &uid);
+            let mut wrap_conn = db.open();
+            let mut rotate_conn = db.open();
+            let ready = Barrier::new(2);
+            let result = std::thread::scope(|scope| {
+                let wrap = scope.spawn(|| {
+                    ready.wait();
+                    code(put_wrap_tx(&mut wrap_conn, &snapshot, &envelope(1), now()))
+                });
+                let rotation = scope.spawn(|| {
+                    ready.wait();
+                    code(write_tx(&mut rotate_conn, |conn| {
+                        lock_key_rotation(conn, &snapshot)?;
+                        diesel::update(users::table.find(&uid))
+                            .set((users::akey.eq("new-key"), users::security_stamp.eq("new-stamp")))
+                            .execute(conn)?;
+                        Ok(())
+                    }))
+                });
+                (wrap.join().unwrap(), rotation.join().unwrap())
+            });
+            let account = load(c, &uid);
+            assert_eq!(account.password_hash, snapshot.password_hash);
+            match result {
+                (Ok(()), Err(409)) => {
+                    assert_eq!(account.akey, "old-key");
+                    assert_eq!(wrap_of(c, &uid), Some(envelope(1)));
+                }
+                (Err(409), Ok(())) => {
+                    assert_eq!(account.akey, "new-key");
+                    assert_eq!(wrap_of(c, &uid), None);
+                }
+                _ => panic!("wrap and rotation must serialize: {result:?}"),
+            }
         }
     }
 
@@ -1506,6 +1581,72 @@ pub(crate) mod db_tests {
                 assert_eq!(status, Status::BadRequest, "{what:?}: {body}");
                 assert_eq!(key_row(c, &uid), after, "{what:?} wrote to the row");
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn hosted_rotation_commits_all_changes_or_none() {
+            use crate::db::{models::Folder, schema::folders};
+
+            let Some((client, db)) = hosted_client("hosted_rotation_commits_all_changes_or_none").await else {
+                return;
+            };
+            let c = &mut db.open();
+            let tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let device = get_uuid();
+            let uid = user(c, &tid, &[&device]);
+            let account = load(c, &uid);
+            let hash = crypto::hash_password(b"test-password", &account.salt, 1);
+            diesel::update(users::table.find(&uid))
+                .set((
+                    users::password_iterations.eq(1),
+                    users::password_hash.eq(hash),
+                    users::akey.eq("old-key"),
+                    users::public_key.eq("pub"),
+                    users::private_key.eq("old-private-key"),
+                ))
+                .execute(c)
+                .unwrap();
+            let folder = Folder::new(account.uuid, "old-name".into());
+            diesel::insert_into(folders::table).values(&folder).execute(c).unwrap();
+            let auth = bearer(c, &device, &uid);
+            let before = key_row(c, &uid);
+            let mut payload = json!({
+                "oldMasterKeyAuthenticationHash": "test-password",
+                "accountUnlockData": {
+                    "emergencyAccessUnlockData": [], "organizationAccountRecoveryUnlockData": [],
+                    "masterPasswordUnlockData": {
+                        "kdfType": account.client_kdf_type, "kdfIterations": account.client_kdf_iter, "email": account.email,
+                        "masterKeyAuthenticationHash": "test-password", "masterKeyEncryptedUserKey": "new-key",
+                    },
+                },
+                "accountKeys": {"userKeyEncryptedAccountPrivateKey": "new-private-key", "accountPublicKey": "pub"},
+                "accountData": {"ciphers": [], "sends": [], "folders": [
+                    {"id": folder.uuid, "name": "new-name"}, {"id": get_uuid(), "name": "missing"},
+                ]},
+            });
+            let post = async |body: &Value| {
+                client
+                    .post("/api/accounts/key-management/rotate-user-account-keys")
+                    .header(ContentType::JSON)
+                    .header(auth.clone())
+                    .body(body.to_string())
+                    .dispatch()
+                    .await
+            };
+            let folder_name = |c: &mut DbConnInner| {
+                folders::table.find(&folder.uuid).select(folders::name).first::<String>(c).unwrap()
+            };
+            let rejected = post(&payload).await;
+            assert_eq!(rejected.status(), Status::BadRequest);
+            assert!(rejected.into_string().await.unwrap().contains("Folder doesn't exist"));
+            assert_eq!(folder_name(c), "old-name");
+            assert_eq!(key_row(c, &uid), before);
+
+            payload["accountData"]["folders"].as_array_mut().unwrap().pop();
+            assert_eq!(post(&payload).await.status(), Status::Ok);
+            assert_eq!(folder_name(c), "new-name");
+            assert_eq!(load(c, &uid).akey, "new-key");
+            assert_ne!(load(c, &uid).security_stamp, before.5);
         }
 
         /// Spec test 13 through the routes: `initialize` races a second `initialize`, `set-password`

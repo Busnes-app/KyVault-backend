@@ -1350,8 +1350,10 @@ pub fn lock_tenant(conn: &mut DbConnInner, id: &str) -> QueryResult<Option<Tenan
     match conn {
         #[cfg(postgresql)]
         DbConnInner::Postgresql(pg) => tenants::table.find(id).for_update().first::<Tenant>(pg).optional(),
-        #[allow(unreachable_patterns, reason = "only reachable when another backend is compiled in")]
-        _ => tenants::table.find(id).first::<Tenant>(conn).optional(),
+        #[cfg(mysql)]
+        DbConnInner::Mysql(mysql) => tenants::table.find(id).for_update().first::<Tenant>(mysql).optional(),
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(sqlite) => tenants::table.find(id).first::<Tenant>(sqlite).optional(),
     }
 }
 

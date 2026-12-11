@@ -7,7 +7,7 @@ use std::{
 
 use diesel::{
     Connection, RunQueryDsl,
-    connection::SimpleConnection,
+    connection::{SimpleConnection, TransactionManager},
     r2d2::{CustomizeConnection, Pool, PooledConnection},
 };
 use rocket::{
@@ -320,6 +320,35 @@ impl DbConnType {
 }
 
 impl DbConn {
+    /// Takes ownership so cancellation drops the pooled connection rather than leaving an
+    /// open transaction accessible to its caller. Diesel discards connections with open transactions.
+    pub async fn write_transaction<T>(
+        self,
+        f: impl AsyncFnOnce(&DbConn) -> Result<T, Error>,
+    ) -> Result<(Self, T), Error> {
+        type Tx = <DbConnInner as Connection>::TransactionManager;
+        self.run(|conn| {
+            #[cfg(sqlite)]
+            #[allow(irrefutable_let_patterns, reason = "single-variant when only sqlite is compiled in")]
+            if let DbConnInner::Sqlite(sqlite) = conn {
+                return diesel::connection::AnsiTransactionManager::begin_transaction_sql(sqlite, "BEGIN IMMEDIATE");
+            }
+            Tx::begin_transaction(conn)
+        })
+        .await?;
+        let result = f(&self).await;
+        let commit = result.is_ok();
+        self.run(move |conn| {
+            if commit {
+                Tx::commit_transaction(conn)
+            } else {
+                Tx::rollback_transaction(conn)
+            }
+        })
+        .await?;
+        Ok((self, result?))
+    }
+
     pub async fn run<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut DbConnInner) -> R + Send,
