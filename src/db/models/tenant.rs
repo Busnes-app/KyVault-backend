@@ -987,6 +987,14 @@ impl Tenant {
             // A revision is never skipped to fit: the overwrite is refused instead. What pruning
             // frees counts against it, so an edit of the same size still fits a full pool.
             let mut revision_net = 0i64;
+            if extras.revisions == RevisionMode::DropAll {
+                // The write deletes its items' revisions, which frees what they held.
+                for cipher in ciphers {
+                    let held =
+                        CipherRevision::held_bytes_tx(conn, &cipher.uuid).map_res("Error checking cipher revisions")?;
+                    revision_net = revision_net.saturating_sub(held);
+                }
+            }
             for old in &revised {
                 let freed = CipherRevision::pruned_bytes_tx(conn, &old.uuid, now_ts)
                     .map_res("Error checking cipher revisions")?;

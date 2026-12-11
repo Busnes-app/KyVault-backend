@@ -79,6 +79,13 @@ impl CipherRevision {
         Ok(newest.is_none_or(|t| t.and_utc().timestamp() + REVISION_MIN_GAP_SECS <= now_ts))
     }
 
+    /// Bytes held by `cipher_uuid`'s revisions.
+    pub fn held_bytes_tx(conn: &mut DbConnInner, cipher_uuid: &CipherId) -> QueryResult<i64> {
+        let held: Vec<Self> =
+            cipher_revisions::table.filter(cipher_revisions::cipher_uuid.eq(cipher_uuid)).load(conn)?;
+        Ok(held.iter().fold(0i64, |sum, r| sum.saturating_add(r.storage_bytes())))
+    }
+
     /// Bytes `keep_tx` would drop for `cipher_uuid` if it ran at `now_ts`, so admission can count
     /// the net growth of a new revision.
     pub fn pruned_bytes_tx(conn: &mut DbConnInner, cipher_uuid: &CipherId, now_ts: i64) -> QueryResult<i64> {

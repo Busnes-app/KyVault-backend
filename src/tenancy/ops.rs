@@ -3416,9 +3416,9 @@ mod tests {
         // Old enough that a plain overwrite would keep a new revision.
         exec(c, "UPDATE cipher_revisions SET created_at = '2025-01-01 00:00:00'");
         let used = committed_bytes(c, "t1").unwrap();
-        // Room for the re-encrypted item and nothing more.
+        // The item grows by 4 bytes and the pool has no room: dropping the revision's 4 pays for it.
         diesel::update(tenants::table.find("t1"))
-            .set((tenants::storage_ceiling_bytes.eq(used + 4), tenants::storage_grant_expires_at.eq(Some(NOW + 300))))
+            .set((tenants::storage_ceiling_bytes.eq(used), tenants::storage_grant_expires_at.eq(Some(NOW + 300))))
             .execute(c)
             .unwrap();
         let mut item: Cipher = ciphers::table.find("c1").first(c).unwrap();
