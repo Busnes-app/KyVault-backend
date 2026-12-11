@@ -25,6 +25,35 @@ jobs:
     # This is done globally to prevent rebuilds when the RUSTFLAGS env variable changes.
     env:
       RUSTFLAGS: "-Dwarnings"
+      KY_TEST_POSTGRES_DSN: "postgresql://ci:ci@127.0.0.1:5432/ci_test"
+      KY_TEST_MYSQL_DSN: "mysql://root:ci@127.0.0.1:3306/ci_test"
+      KY_TEST_REQUIRE_EXTERNAL_DB: "1"
+    services:
+      postgres:
+        image: postgres:18.7-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d ci_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql:8.4@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378
+        env:
+          MYSQL_ROOT_PASSWORD: ci
+          MYSQL_DATABASE: ci_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pci --silent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
     strategy:
       fail-fast: false
       matrix:

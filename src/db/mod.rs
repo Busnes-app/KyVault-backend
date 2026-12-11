@@ -486,6 +486,112 @@ pub fn test_sqlite_conn_at(url: &str) -> DbConnInner {
     DbConnInner::Sqlite(conn)
 }
 
+/// Isolated PostgreSQL test schema with all migrations applied; dropped automatically on `Drop`.
+#[cfg(all(test, postgresql))]
+pub struct TestPgDb {
+    dsn: String,
+    schema: String,
+}
+
+#[cfg(all(test, postgresql))]
+impl TestPgDb {
+    pub fn create(dsn: &str) -> Self {
+        use diesel_migrations::MigrationHarness;
+        let schema = format!("kv_test_{}", crate::crypto::generate_id::<8>());
+        let mut admin = diesel::pg::PgConnection::establish(dsn).expect("connect postgresql");
+        diesel::sql_query(format!("CREATE SCHEMA \"{schema}\"")).execute(&mut admin).expect("create pg schema");
+        let db = Self {
+            dsn: dsn.to_owned(),
+            schema,
+        };
+        let mut conn = db.connect_raw();
+        conn.run_pending_migrations(postgresql_migrations::MIGRATIONS).expect("run postgresql migrations");
+        db
+    }
+
+    fn connect_raw(&self) -> diesel::pg::PgConnection {
+        let mut conn = diesel::pg::PgConnection::establish(&self.dsn).expect("connect postgresql");
+        diesel::sql_query(format!("SET search_path TO \"{}\"", self.schema))
+            .execute(&mut conn)
+            .expect("set pg search_path");
+        conn
+    }
+
+    pub fn connect(&self) -> DbConnInner {
+        DbConnInner::Postgresql(self.connect_raw())
+    }
+}
+
+#[cfg(all(test, postgresql))]
+impl Drop for TestPgDb {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = diesel::pg::PgConnection::establish(&self.dsn) {
+            drop(diesel::sql_query(format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", self.schema)).execute(&mut admin));
+        }
+    }
+}
+
+/// Isolated MySQL test database with all migrations applied; dropped automatically on `Drop`.
+#[cfg(all(test, mysql))]
+pub struct TestMysqlDb {
+    admin_dsn: String,
+    db_dsn: String,
+    database: String,
+}
+
+#[cfg(all(test, mysql))]
+impl TestMysqlDb {
+    pub fn create(dsn: &str) -> Self {
+        use diesel_migrations::MigrationHarness;
+        let database = format!("kv_test_{}", crate::crypto::generate_id::<8>());
+        let mut admin = diesel::mysql::MysqlConnection::establish(dsn).expect("connect mysql");
+        diesel::sql_query(format!("CREATE DATABASE `{database}`")).execute(&mut admin).expect("create mysql db");
+        let mut parsed = url::Url::parse(dsn).expect("parse mysql dsn");
+        parsed.set_path(&format!("/{database}"));
+        let db = Self {
+            admin_dsn: dsn.to_owned(),
+            db_dsn: parsed.into(),
+            database,
+        };
+        let mut conn = db.connect_raw();
+        diesel::sql_query("SET FOREIGN_KEY_CHECKS = 0").execute(&mut conn).expect("disable fk checks");
+        conn.run_pending_migrations(mysql_migrations::MIGRATIONS).expect("run mysql migrations");
+        diesel::sql_query("SET FOREIGN_KEY_CHECKS = 1").execute(&mut conn).expect("enable fk checks");
+        db
+    }
+
+    fn connect_raw(&self) -> diesel::mysql::MysqlConnection {
+        diesel::mysql::MysqlConnection::establish(&self.db_dsn).expect("connect mysql test db")
+    }
+
+    pub fn connect(&self) -> DbConnInner {
+        DbConnInner::Mysql(self.connect_raw())
+    }
+
+    pub fn revert_last_migration(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use diesel_migrations::MigrationHarness;
+        let mut conn = self.connect_raw();
+        conn.revert_last_migration(mysql_migrations::MIGRATIONS)?;
+        Ok(())
+    }
+
+    pub fn run_pending_migrations(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use diesel_migrations::MigrationHarness;
+        let mut conn = self.connect_raw();
+        conn.run_pending_migrations(mysql_migrations::MIGRATIONS)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, mysql))]
+impl Drop for TestMysqlDb {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = diesel::mysql::MysqlConnection::establish(&self.admin_dsn) {
+            drop(diesel::sql_query(format!("DROP DATABASE IF EXISTS `{}`", self.database)).execute(&mut admin));
+        }
+    }
+}
+
 // Embed the migrations from the migrations folder into the application
 // This way, the program automatically migrates the database to the latest version
 // https://docs.rs/diesel_migrations/*/diesel_migrations/macro.embed_migrations.html
