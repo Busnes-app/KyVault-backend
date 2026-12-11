@@ -81,7 +81,7 @@ impl TwoFactor {
 /// Database methods
 impl TwoFactor {
     /// `data` is sealed at rest, bound to this row; the loaders below open it.
-    fn sealed(&self) -> Self {
+    pub(crate) fn sealed(&self) -> Self {
         Self {
             uuid: self.uuid.clone(),
             user_uuid: self.user_uuid.clone(),
@@ -92,7 +92,7 @@ impl TwoFactor {
         }
     }
 
-    fn opened(mut self) -> Self {
+    pub(crate) fn opened(mut self) -> Self {
         self.data = crypto::open("twofactor", "data", &self.uuid.0, &self.data).unwrap_or_else(|| {
             error!("Two-factor row {} could not be opened", self.uuid.0);
             String::new()
@@ -313,24 +313,5 @@ impl From<WebauthnRegistrationV3> for WebauthnRegistration {
             migrated: value.migrated,
             credential: Credential::from(value.credential).into(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn data_is_sealed_for_its_row_and_opens_back() {
-        let tf = TwoFactor::new(UserId::from("u1".to_owned()), TwoFactorType::Authenticator, "BASE32SECRET".into());
-        let sealed = tf.sealed();
-        assert!(crypto::is_sealed(&sealed.data) && !sealed.data.contains("BASE32SECRET"));
-        assert_eq!(sealed.sealed().opened().data, "BASE32SECRET");
-        // Moved to another row it does not open, and yields no data rather than someone else's
-        let moved = TwoFactor {
-            uuid: TwoFactorId("other".into()),
-            ..sealed
-        };
-        assert_eq!(moved.opened().data, "");
     }
 }

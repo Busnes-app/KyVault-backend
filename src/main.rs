@@ -58,6 +58,8 @@ mod db;
 mod http_client;
 mod mail;
 mod ratelimit;
+#[cfg(test)]
+mod seal_tests;
 mod sso;
 mod sso_client;
 mod storage;
