@@ -30,6 +30,22 @@ table! {
 }
 
 table! {
+    cipher_revisions (id) {
+        id -> Text,
+        cipher_uuid -> Text,
+        tenant_id -> Text,
+        created_at -> Timestamp,
+        atype -> Integer,
+        name -> Text,
+        notes -> Nullable<Text>,
+        fields -> Nullable<Text>,
+        data -> Text,
+        password_history -> Nullable<Text>,
+        key -> Nullable<Text>,
+    }
+}
+
+table! {
     ciphers_collections (cipher_uuid, collection_uuid) {
         cipher_uuid -> Text,
         collection_uuid -> Text,
@@ -467,6 +483,7 @@ joinable!(tenant_recovery_bundles -> users (user_uuid));
 allow_tables_to_appear_in_same_query!(
     archives,
     attachments,
+    cipher_revisions,
     ciphers,
     ciphers_collections,
     collections,

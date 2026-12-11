@@ -1,10 +1,10 @@
 use chrono::Utc;
 use num_traits::FromPrimitive;
 use rocket::{
-    Route,
+    Either, Route,
     form::{Form, FromForm},
     http::{Accept, Cookie, CookieJar, MediaType, SameSite},
-    response::Redirect,
+    response::{Redirect, content::RawHtml},
     serde::json::Json,
 };
 use serde_json::Value;
@@ -15,7 +15,7 @@ use crate::{
         ApiResult, EmptyResult, JsonResult,
         core::{
             accounts::{PreloginData, RegisterData, kdf_upgrade, prelogin, register},
-            log_user_event,
+            log_user_event, step_up,
             two_factor::{
                 authenticator, duo_oidc, email, enforce_2fa_policy, is_twofactor_provider_usable, webauthn, yubikey,
             },
@@ -1099,6 +1099,7 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
                 | TwoFactorType::EmailVerificationChallenge
                 | TwoFactorType::OrganizationDuo
                 | TwoFactorType::ProtectedActions
+                | TwoFactorType::StepUp
                 | TwoFactorType::RecoveryCode
                 | TwoFactorType::Remember
                 | TwoFactorType::U2f
@@ -1311,9 +1312,15 @@ fn prevalidate() -> JsonResult {
 
 const SSO_BINDING_COOKIE: &str = "VW_SSO_BINDING";
 
+type SignInReply = ApiResult<Either<Redirect, RawHtml<String>>>;
+
 #[get("/connect/oidc-signin?<code>&<state>", rank = 1)]
-async fn oidcsignin(code: OIDCCode, state: String, cookies: &CookieJar<'_>, mut conn: DbConn) -> ApiResult<Redirect> {
-    oidcsignin_redirect(state, code, None, cookies, &mut conn).await
+async fn oidcsignin(code: OIDCCode, state: String, cookies: &CookieJar<'_>, mut conn: DbConn) -> SignInReply {
+    let decoded = sso::decode_state(&state)?;
+    if step_up::is_step_up_state(&decoded) {
+        return Ok(Either::Right(step_up::callback(&decoded, Some(code.to_string()), cookies, &conn).await));
+    }
+    oidcsignin_redirect(state, code, None, cookies, &mut conn).await.map(Either::Left)
 }
 
 // Bitwarden client appear to only care for code and state
@@ -1326,7 +1333,11 @@ async fn oidcsignin_error(
     error_description: Option<String>,
     cookies: &CookieJar<'_>,
     mut conn: DbConn,
-) -> ApiResult<Redirect> {
+) -> SignInReply {
+    let decoded = sso::decode_state(&state)?;
+    if step_up::is_step_up_state(&decoded) {
+        return Ok(Either::Right(step_up::callback(&decoded, None, cookies, &conn).await));
+    }
     oidcsignin_redirect(
         state.clone(),
         state.into(),
@@ -1338,6 +1349,7 @@ async fn oidcsignin_error(
         &mut conn,
     )
     .await
+    .map(Either::Left)
 }
 
 // The state was encoded using Base64 to ensure no issue with providers.
