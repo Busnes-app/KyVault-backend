@@ -250,6 +250,16 @@ mod two_factor_tests {
             data: sealed.data,
             ..TwoFactor::new(UserId::from("u1".to_owned()), TwoFactorType::Authenticator, String::new())
         };
-        assert_eq!(moved.opened().data, "");
+        let moved = moved.opened();
+        assert_eq!((moved.data.as_str(), moved.enabled), ("", false));
+    }
+
+    #[test]
+    fn tampered_authenticator_fails_closed() {
+        let tf = TwoFactor::new(UserId::from("u1".to_owned()), TwoFactorType::Authenticator, "JBSWY3DPEHPK3PXP".into());
+        let mut sealed = tf.sealed();
+        sealed.data.push('A');
+        let opened = sealed.opened();
+        assert!(!opened.enabled && opened.data.is_empty() && opened.is_unopenable());
     }
 }

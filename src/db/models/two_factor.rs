@@ -92,12 +92,21 @@ impl TwoFactor {
         }
     }
 
+    /// A row that cannot be opened (wrong key, tampered, moved) comes back disabled and empty, so it
+    /// is never a usable provider and never an empty secret that a login could satisfy.
     pub(crate) fn opened(mut self) -> Self {
-        self.data = crypto::open("twofactor", "data", &self.uuid.0, &self.data).unwrap_or_else(|| {
-            error!("Two-factor row {} could not be opened", self.uuid.0);
-            String::new()
-        });
+        if let Some(data) = crypto::open("twofactor", "data", &self.uuid.0, &self.data) {
+            self.data = data;
+        } else {
+            error!("Two-factor row {} could not be opened; it is disabled", self.uuid.0);
+            self.data = String::new();
+            self.enabled = false;
+        }
         self
+    }
+
+    pub(crate) fn is_unopenable(&self) -> bool {
+        self.data.is_empty() && !self.enabled
     }
 
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
@@ -173,6 +182,7 @@ impl TwoFactor {
         })
         .await
         .map(Self::opened)
+        .filter(|tf| !tf.is_unopenable())
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {

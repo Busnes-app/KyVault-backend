@@ -112,8 +112,10 @@ pub async fn validate_totp_code(
 ) -> EmptyResult {
     use totp_lite::{Sha1, totp_custom};
 
-    let Ok(decoded_secret) = BASE32.decode(secret.as_bytes()) else {
-        err!("Invalid TOTP secret")
+    // Enrolment only accepts 20-byte secrets; never accept an empty one
+    let decoded_secret = match BASE32.decode(secret.as_bytes()) {
+        Ok(s) if s.len() == 20 => s,
+        _ => err!("Invalid TOTP secret"),
     };
 
     let mut twofactor = match TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn).await {
