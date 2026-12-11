@@ -3999,8 +3999,8 @@ mod tests {
     }
 }
 
-/// Spec test 20 on SQLite and, where CI provides it, PostgreSQL.
-#[cfg(all(test, any(sqlite, postgresql)))]
+/// Spec test 20 on SQLite and, where CI provides them, PostgreSQL and MySQL.
+#[cfg(all(test, any(sqlite, postgresql, mysql)))]
 mod tombstone_tests {
     use super::*;
     use crate::{
@@ -4175,7 +4175,7 @@ mod tombstone_tests {
 
             // An expired tombstone answers as an unknown token.
             diesel::update(device_revocations::table.find(sha256_hex(format!("rt-{}-{uid}", devs[0]).as_bytes())))
-                .set(device_revocations::expires_at.eq(chrono::Utc::now().naive_utc()))
+                .set(device_revocations::expires_at.eq(chrono::Utc::now().naive_utc() - chrono::TimeDelta::seconds(1)))
                 .execute(c)
                 .unwrap();
             assert_eq!(grant(c, &token, true), plain, "expired tombstone");

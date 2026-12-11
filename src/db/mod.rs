@@ -516,17 +516,20 @@ pub fn test_sqlite_conn_at(url: &str) -> DbConnInner {
 }
 
 /// A database for backend-generic tests: a file-backed SQLite (threads can share it) and, when
-/// `KY_TEST_POSTGRES_DSN` is set, PostgreSQL. CI sets it; a CI run without it fails.
-#[cfg(all(test, any(sqlite, postgresql)))]
+/// `KY_TEST_POSTGRES_DSN` / `KY_TEST_MYSQL_DSN` are set, PostgreSQL and MySQL. CI sets both; a
+/// CI run (or `KY_TEST_REQUIRE_EXTERNAL_DB=1`) without them fails.
+#[cfg(all(test, any(sqlite, postgresql, mysql)))]
 #[derive(Clone)]
 pub enum TestDb {
     #[cfg(sqlite)]
     Sqlite(String),
     #[cfg(postgresql)]
     Postgresql(String),
+    #[cfg(mysql)]
+    Mysql(String),
 }
 
-#[cfg(all(test, any(sqlite, postgresql)))]
+#[cfg(all(test, any(sqlite, postgresql, mysql)))]
 impl TestDb {
     pub fn all() -> Vec<Self> {
         let mut dbs = Vec::new();
@@ -546,10 +549,18 @@ impl TestDb {
             std::fs::copy(template, &path).expect("copy sqlite template");
             dbs.push(Self::Sqlite(path.display().to_string()));
         }
+        #[cfg(any(postgresql, mysql))]
+        let require_external =
+            std::env::var_os("CI").is_some() || std::env::var("KY_TEST_REQUIRE_EXTERNAL_DB").as_deref() == Ok("1");
         #[cfg(postgresql)]
         match std::env::var("KY_TEST_POSTGRES_DSN") {
             Ok(dsn) => dbs.push(Self::Postgresql(dsn)),
-            Err(_) => assert!(std::env::var_os("CI").is_none(), "CI must set KY_TEST_POSTGRES_DSN"),
+            Err(_) => assert!(!require_external, "CI must set KY_TEST_POSTGRES_DSN"),
+        }
+        #[cfg(mysql)]
+        match std::env::var("KY_TEST_MYSQL_DSN") {
+            Ok(dsn) => dbs.push(Self::Mysql(dsn)),
+            Err(_) => assert!(!require_external, "CI must set KY_TEST_MYSQL_DSN"),
         }
         dbs
     }
@@ -569,6 +580,24 @@ impl TestDb {
                     *migrated = true;
                 }
                 DbConnInner::Postgresql(conn)
+            }
+            #[cfg(mysql)]
+            Self::Mysql(dsn) => {
+                use diesel_migrations::MigrationHarness;
+                static MIGRATED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+                let mut conn = diesel::mysql::MysqlConnection::establish(dsn).expect("connect to KY_TEST_MYSQL_DSN");
+                let mut migrated = MIGRATED.lock().unwrap();
+                if !*migrated {
+                    diesel::sql_query("SET FOREIGN_KEY_CHECKS = 0")
+                        .execute(&mut conn)
+                        .expect("disable mysql foreign key checks");
+                    conn.run_pending_migrations(mysql_migrations::MIGRATIONS).expect("run mysql migrations");
+                    diesel::sql_query("SET FOREIGN_KEY_CHECKS = 1")
+                        .execute(&mut conn)
+                        .expect("enable mysql foreign key checks");
+                    *migrated = true;
+                }
+                DbConnInner::Mysql(conn)
             }
         }
     }

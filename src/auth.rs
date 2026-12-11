@@ -130,7 +130,7 @@ pub fn prelogin_kdf_index(email: &str, len: usize) -> usize {
 }
 
 /// Test-only signing keys, set once per test binary without CONFIG.
-#[cfg(all(test, any(sqlite, postgresql)))]
+#[cfg(all(test, any(sqlite, postgresql, mysql)))]
 pub fn init_test_keys() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {

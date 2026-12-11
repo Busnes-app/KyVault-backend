@@ -55,8 +55,9 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
   caches when the host lacks them. Create the ignored `data/` directory before
   full unit tests: the read-only checkout mount cannot create it for config validation.
   Live integration runs use `worker/e2e/run.sh`.
-- DB tests (`db::TestDb`) run on SQLite and, when `KY_TEST_POSTGRES_DSN` is set, PostgreSQL.
-  CI provides a postgres service and refuses to skip it.
+- DB tests (`db::TestDb`) run on SQLite and, when `KY_TEST_POSTGRES_DSN` / `KY_TEST_MYSQL_DSN` are
+  set, PostgreSQL and MySQL. CI provides both services (`KY_TEST_REQUIRE_EXTERNAL_DB=1`) and
+  refuses to skip them.
 - Run `scripts/check-pqc-tls.sh`; from `worker/`, run `go test -race ./...` and
   `GODEBUG=fips140=on go test -count=1 -v -run PQ ./...`. CI uses `worker/go.mod`'s Go version.
 

@@ -148,11 +148,10 @@ macro_rules! uninitialised {
     };
 }
 
-/// The account still has its keyring wrap.
-macro_rules! has_wrap {
-    () => {
-        diesel::dsl::exists(user_keyrings::table.filter(user_keyrings::user_uuid.eq(users::uuid)))
-    };
+/// Whether the account has a keyring wrap. Checked after locking the `users` row so MySQL's
+/// InnoDB never takes a shared gap lock on `user_keyrings` inside an `UPDATE users` subquery.
+fn user_has_wrap(c: &mut DbConnInner, user: &str) -> QueryResult<bool> {
+    diesel::select(diesel::dsl::exists(user_keyrings::table.find(user))).get_result(c)
 }
 
 fn insert_wrap(c: &mut DbConnInner, user: &str, envelope: &str) -> QueryResult<usize> {
@@ -242,7 +241,8 @@ fn binding_with(
     redirect_uri: &str,
 ) -> PendingBinding {
     // An export-only session expects a handoff only when there is a keyring wrap to open (§5.4).
-    // `delivered` never matters here: KyIdentity always sends false for export-only handoffs.
+    // `delivered` never affects `handoff_expected`: KyIdentity may send either `true` or `false`
+    // for export-only handoffs, and `claim_binding_tx` never grants an allowance for export-only.
     let handoff_expected = !auth.is_staff_admin && (!export_only || has_wrap);
     let binding = json!({
         "handoff_expected": handoff_expected,
@@ -277,18 +277,43 @@ fn record_binding_tx(
     delivered: bool,
     now: NaiveDateTime,
 ) -> EmptyResult {
-    conn.transaction(|c| {
-        diesel::delete(sso_keyring_bindings::table.find(device)).execute(c)?;
-        diesel::insert_into(sso_keyring_bindings::table)
-            .values((
-                sso_keyring_bindings::device_uuid.eq(device),
-                sso_keyring_bindings::user_uuid.eq(user),
-                sso_keyring_bindings::binding.eq(binding),
-                sso_keyring_bindings::delivered.eq(delivered),
-                sso_keyring_bindings::expires_at.eq(now + TimeDelta::seconds(BINDING_SECS)),
-            ))
-            .execute(c)
-    })
+    let expires = now + TimeDelta::seconds(BINDING_SECS);
+    let values = (
+        sso_keyring_bindings::device_uuid.eq(device),
+        sso_keyring_bindings::user_uuid.eq(user),
+        sso_keyring_bindings::binding.eq(binding),
+        sso_keyring_bindings::delivered.eq(delivered),
+        sso_keyring_bindings::expires_at.eq(expires),
+    );
+    let update = (
+        sso_keyring_bindings::user_uuid.eq(user),
+        sso_keyring_bindings::binding.eq(binding),
+        sso_keyring_bindings::delivered.eq(delivered),
+        sso_keyring_bindings::expires_at.eq(expires),
+    );
+    match conn {
+        #[cfg(mysql)]
+        DbConnInner::Mysql(c) => diesel::insert_into(sso_keyring_bindings::table)
+            .values(values)
+            .on_conflict(diesel::dsl::DuplicatedKeys)
+            .do_update()
+            .set(update)
+            .execute(c),
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(c) => diesel::insert_into(sso_keyring_bindings::table)
+            .values(values)
+            .on_conflict(sso_keyring_bindings::device_uuid)
+            .do_update()
+            .set(update)
+            .execute(c),
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(c) => diesel::insert_into(sso_keyring_bindings::table)
+            .values(values)
+            .on_conflict(sso_keyring_bindings::device_uuid)
+            .do_update()
+            .set(update)
+            .execute(c),
+    }
     .map_res("Error recording keyring binding")
 }
 
@@ -316,14 +341,36 @@ fn claim_binding_tx(
             && !export_only
             && diesel::select(diesel::dsl::exists(users::table.find(user).filter(uninitialised!()))).get_result(c)?;
         if allowance {
-            diesel::delete(sso_key_setup::table.find(device)).execute(c)?;
-            diesel::insert_into(sso_key_setup::table)
-                .values((
-                    sso_key_setup::device_uuid.eq(device),
-                    sso_key_setup::user_uuid.eq(user),
-                    sso_key_setup::expires_at.eq(now + TimeDelta::seconds(BINDING_SECS)),
-                ))
-                .execute(c)?;
+            let expires = now + TimeDelta::seconds(BINDING_SECS);
+            let values = (
+                sso_key_setup::device_uuid.eq(device),
+                sso_key_setup::user_uuid.eq(user),
+                sso_key_setup::expires_at.eq(expires),
+            );
+            let update = (sso_key_setup::user_uuid.eq(user), sso_key_setup::expires_at.eq(expires));
+            match c {
+                #[cfg(mysql)]
+                DbConnInner::Mysql(c) => diesel::insert_into(sso_key_setup::table)
+                    .values(values)
+                    .on_conflict(diesel::dsl::DuplicatedKeys)
+                    .do_update()
+                    .set(update)
+                    .execute(c)?,
+                #[cfg(postgresql)]
+                DbConnInner::Postgresql(c) => diesel::insert_into(sso_key_setup::table)
+                    .values(values)
+                    .on_conflict(sso_key_setup::device_uuid)
+                    .do_update()
+                    .set(update)
+                    .execute(c)?,
+                #[cfg(sqlite)]
+                DbConnInner::Sqlite(c) => diesel::insert_into(sso_key_setup::table)
+                    .values(values)
+                    .on_conflict(sso_key_setup::device_uuid)
+                    .do_update()
+                    .set(update)
+                    .execute(c)?,
+            };
         }
         Ok(Some((binding, delivered, allowance)))
     })
@@ -415,14 +462,21 @@ fn initialize_hosted_account(
         if !consume_proof(c, device, user, Proof::AllowanceOrStepUp, now)? {
             err_code!(STEP_UP_REQUIRED, 400)
         }
-        let set = diesel::update(users::table.find(user).filter(uninitialised!()))
-            .set((
-                users::public_key.eq(&keys.public_key),
-                users::private_key.eq(&keys.encrypted_private_key),
-                users::updated_at.eq(now),
-            ))
-            .execute(c)?;
-        if set != 1 {
+        let set = diesel::update(
+            users::table
+                .find(user)
+                .filter(users::private_key.is_null())
+                .filter(users::public_key.is_null())
+                .filter(users::password_hash.eq(Vec::<u8>::new()))
+                .filter(users::akey.eq("")),
+        )
+        .set((
+            users::public_key.eq(&keys.public_key),
+            users::private_key.eq(&keys.encrypted_private_key),
+            users::updated_at.eq(now),
+        ))
+        .execute(c)?;
+        if set != 1 || user_has_wrap(c, user)? {
             err_code!("This vault is already set up", 409)
         }
         insert_wrap(c, user, &keys.keyring_user_key)?;
@@ -479,7 +533,7 @@ pub(super) fn lock_key_rotation(c: &mut DbConnInner, user: &User) -> EmptyResult
     if locked.is_none() {
         err_code!("The account changed; sign in again", 409)
     }
-    if diesel::select(diesel::dsl::exists(user_keyrings::table.find(&user.uuid))).get_result::<bool>(c)? {
+    if user_has_wrap(c, &user.uuid)? {
         err_code!("Remove Krotri Account unlock before rotating your encryption key", 409)
     }
     Ok(())
@@ -494,12 +548,11 @@ fn put_wrap_tx(c: &mut DbConnInner, user: &User, envelope: &str, now: NaiveDateT
                 .filter(users::enabled.eq(true))
                 .filter(users::security_stamp.eq(&user.security_stamp))
                 .filter(users::password_hash.eq(&user.password_hash))
-                .filter(users::akey.ne(""))
-                .filter(diesel::dsl::not(has_wrap!())),
+                .filter(users::akey.ne("")),
         )
         .set(users::updated_at.eq(now))
         .execute(c)?;
-        if same != 1 {
+        if same != 1 || user_has_wrap(c, &user.uuid)? {
             err_code!("This account already has a keyring wrap", 409)
         }
         insert_wrap(c, &user.uuid.to_string(), envelope)?;
@@ -579,11 +632,7 @@ fn set_master_password_tx(conn: &mut DbConnInner, device: &str, user: &User, now
             err_code!(STEP_UP_REQUIRED, 400)
         }
         let set = diesel::update(
-            users::table
-                .find(&uid)
-                .filter(users::password_hash.eq(Vec::<u8>::new()))
-                .filter(users::akey.eq(""))
-                .filter(has_wrap!()),
+            users::table.find(&uid).filter(users::password_hash.eq(Vec::<u8>::new())).filter(users::akey.eq("")),
         )
         .set((
             users::password_hash.eq(&user.password_hash),
@@ -596,7 +645,7 @@ fn set_master_password_tx(conn: &mut DbConnInner, device: &str, user: &User, now
             users::updated_at.eq(now),
         ))
         .execute(c)?;
-        if set != 1 {
+        if set != 1 || !user_has_wrap(c, &uid)? {
             err_code!("This account already has a master password", 409)
         }
         Ok(())
@@ -639,20 +688,47 @@ fn start_step_up_tx(
     verifier: &str,
     now: NaiveDateTime,
 ) -> EmptyResult {
-    conn.transaction(|c| {
-        diesel::delete(sso_stepup::table.find(device)).execute(c)?;
-        diesel::insert_into(sso_stepup::table)
-            .values((
-                sso_stepup::device_uuid.eq(device),
-                sso_stepup::user_uuid.eq(user),
-                sso_stepup::state.eq(state),
-                sso_stepup::verifier.eq(verifier),
-                sso_stepup::verified.eq(false),
-                sso_stepup::created_at.eq(now),
-                sso_stepup::expires_at.eq(now + TimeDelta::seconds(STEP_UP_SECS)),
-            ))
-            .execute(c)
-    })
+    let expires = now + TimeDelta::seconds(STEP_UP_SECS);
+    let values = (
+        sso_stepup::device_uuid.eq(device),
+        sso_stepup::user_uuid.eq(user),
+        sso_stepup::state.eq(state),
+        sso_stepup::verifier.eq(verifier),
+        sso_stepup::verified.eq(false),
+        sso_stepup::created_at.eq(now),
+        sso_stepup::expires_at.eq(expires),
+    );
+    let update = (
+        sso_stepup::user_uuid.eq(user),
+        sso_stepup::state.eq(state),
+        sso_stepup::verifier.eq(verifier),
+        sso_stepup::verified.eq(false),
+        sso_stepup::created_at.eq(now),
+        sso_stepup::expires_at.eq(expires),
+    );
+    match conn {
+        #[cfg(mysql)]
+        DbConnInner::Mysql(c) => diesel::insert_into(sso_stepup::table)
+            .values(values)
+            .on_conflict(diesel::dsl::DuplicatedKeys)
+            .do_update()
+            .set(update)
+            .execute(c),
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(c) => diesel::insert_into(sso_stepup::table)
+            .values(values)
+            .on_conflict(sso_stepup::device_uuid)
+            .do_update()
+            .set(update)
+            .execute(c),
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(c) => diesel::insert_into(sso_stepup::table)
+            .values(values)
+            .on_conflict(sso_stepup::device_uuid)
+            .do_update()
+            .set(update)
+            .execute(c),
+    }
     .map_res("Error starting keyring step-up")
 }
 
@@ -996,8 +1072,8 @@ mod tests {
     }
 }
 
-/// Spec tests run on SQLite and, where CI provides it, PostgreSQL (`TestDb`).
-#[cfg(all(test, any(sqlite, postgresql)))]
+/// Spec tests run on SQLite and, where CI provides them, PostgreSQL and MySQL (`TestDb`).
+#[cfg(all(test, any(sqlite, postgresql, mysql)))]
 pub(crate) mod db_tests {
     use std::sync::{Arc, Barrier};
 
@@ -1158,13 +1234,19 @@ pub(crate) mod db_tests {
             assert!(expected(true, true), "export-only with a keyring wrap expects the handoff");
             assert!(!expected(false, true), "export-only without a wrap opens its export with the password");
 
-            // KyIdentity sends delivered=false on every export-only handoff: the binding still says
-            // a handoff is expected, is still handed out once, and grants no allowance.
-            let p = pending(false, true, true);
-            assert!(!p.delivered);
-            assert_eq!(serde_json::from_str::<Value>(&p.binding).unwrap()["handoff_expected"], true);
-            record_binding_tx(c, &d1, &uid, &p.binding, p.delivered, now).unwrap();
-            assert_eq!(claim_binding_tx(c, &d1, &uid, true, now).unwrap(), Some((p.binding.clone(), false, false)));
+            // KyIdentity may send either delivered=false or delivered=true on an export-only
+            // handoff: either way the binding expects the handoff when a wrap exists, is handed
+            // out once, and grants no first-key allowance.
+            for delivered in [false, true] {
+                let p = pending(delivered, true, true);
+                assert_eq!(p.delivered, delivered);
+                assert_eq!(serde_json::from_str::<Value>(&p.binding).unwrap()["handoff_expected"], true);
+                record_binding_tx(c, &d1, &uid, &p.binding, p.delivered, now).unwrap();
+                assert_eq!(
+                    claim_binding_tx(c, &d1, &uid, true, now).unwrap(),
+                    Some((p.binding.clone(), delivered, false))
+                );
+            }
         }
     }
 
@@ -1182,9 +1264,9 @@ pub(crate) mod db_tests {
             record_binding_tx(c, &d, &uid, "{}", false, now).unwrap();
             assert_eq!(claim_binding_tx(c, &d, &uid, false, now).unwrap().map(|r| r.2), Some(false));
             assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &keys(1), now)), step_up_required());
-            // An export-only claim grants none.
+            // An export-only claim grants no allowance even when delivered=true.
             record_binding_tx(c, &d, &uid, "{}", true, now).unwrap();
-            assert_eq!(claim_binding_tx(c, &d, &uid, true, now).unwrap().map(|r| r.2), Some(false));
+            assert_eq!(claim_binding_tx(c, &d, &uid, true, now).unwrap(), Some(("{}".to_owned(), true, false)));
             assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &keys(1), now)), step_up_required());
             // Expired after 60 s.
             grant(c, &d, &uid, now);
@@ -1332,8 +1414,8 @@ pub(crate) mod db_tests {
         }
     }
 
-    /// Spec test 13 on SQLite and PostgreSQL: real threads. Exactly one initializer writes; the
-    /// loser gets 409. The stock writers race through the real routes in `routes` below.
+    /// Spec test 13 on SQLite, PostgreSQL and MySQL: real threads. Exactly one initializer writes;
+    /// the loser gets 409. The stock writers race through the real routes in `routes` below.
     #[test]
     fn racing_initializers_write_once() {
         #[derive(Clone, Copy, PartialEq)]
@@ -1445,7 +1527,9 @@ pub(crate) mod db_tests {
         /// `None` outside the own process, or locally without PostgreSQL (CI always sets it).
         async fn hosted_client(test: &str) -> Option<(Client, TestDb)> {
             let Ok(dsn) = std::env::var("KY_TEST_POSTGRES_DSN") else {
-                assert!(std::env::var_os("CI").is_none(), "CI must set KY_TEST_POSTGRES_DSN");
+                let require_external = std::env::var_os("CI").is_some()
+                    || std::env::var("KY_TEST_REQUIRE_EXTERNAL_DB").as_deref() == Ok("1");
+                assert!(!require_external, "CI must set KY_TEST_POSTGRES_DSN");
                 return None;
             };
             let data = std::env::temp_dir().join("kyvault-route-tests");
