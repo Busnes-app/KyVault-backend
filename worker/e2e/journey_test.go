@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -469,10 +470,18 @@ func TestLiveHostedJourney(t *testing.T) {
 	t.Run("2b2 a password change revokes every earlier refresh token", func(t *testing.T) {
 		here := signedIn(t, e.ssoSignIn(t, r1, bob.claims(), bob.device()))
 		other := signedIn(t, e.ssoSignIn(t, r2, bob.claims(), bob.device()+"-phone"))
+		live := make([]string, 0, 2)
 		for _, a := range []tokenAnswer{here, other} {
-			if r, err := refresh(r1, *a.RefreshToken); err != nil || r.code != 200 {
+			r, err := refresh(r1, *a.RefreshToken)
+			if err != nil || r.code != 200 {
 				t.Fatalf("refresh before the password change: %v %d %s", err, r.code, r.body)
 			}
+			var rotated tokenAnswer
+			r.json(t, &rotated)
+			if rotated.RefreshToken == nil {
+				t.Fatalf("refresh returned no refresh_token: %s", r.body)
+			}
+			live = append(live, *rotated.RefreshToken)
 		}
 		newPassword := "bob new master password"
 		mk := masterKey(newPassword, bob.email, kdfIterations)
@@ -485,9 +494,101 @@ func TestLiveHostedJourney(t *testing.T) {
 		}
 		bob.password = newPassword
 		// A thief's copy of any device's refresh token, this one's included, stops working.
-		for _, a := range []tokenAnswer{here, other} {
-			if r, err := refresh(r2, *a.RefreshToken); err != nil || r.code == 200 {
+		for _, rt := range live {
+			if r, err := refresh(r2, rt); err != nil || r.code == 200 {
 				t.Fatalf("a refresh token survived the password change: %v %d", err, r.code)
+			}
+		}
+	})
+
+	t.Run("2b3 hosted session ceilings cap web SSO refresh and refuse expired or unbounded tokens", func(t *testing.T) {
+		decodePayload := func(jwt string) map[string]any {
+			t.Helper()
+			parts := strings.Split(jwt, ".")
+			if len(parts) != 3 {
+				t.Fatalf("malformed JWT: %q", jwt)
+			}
+			raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+			must(t, err)
+			var claims map[string]any
+			must(t, json.Unmarshal(raw, &claims))
+			return claims
+		}
+		intClaim := func(m map[string]any, key string) int64 {
+			t.Helper()
+			v, ok := m[key].(float64)
+			if !ok {
+				t.Fatalf("missing numeric claim %q in %v", key, m)
+			}
+			return int64(v)
+		}
+
+		before := time.Now().Unix()
+		signed := signedIn(t, e.ssoSignIn(t, r1, bob.claims(), bob.device()))
+		if signed.RefreshToken == nil {
+			t.Fatal("hosted web SSO sign-in returned no refresh_token")
+		}
+		accClaims := decodePayload(signed.AccessToken)
+		refClaims := decodePayload(*signed.RefreshToken)
+		after := time.Now().Unix()
+
+		if exp := intClaim(accClaims, "exp"); exp < before+840 || exp > after+900 {
+			t.Fatalf("hosted access token exp %d outside 15 min ceiling [%d..%d]", exp, before+840, after+900)
+		}
+		idleExp := intClaim(refClaims, "exp")
+		absExp := intClaim(refClaims, "abs_exp")
+		if idleExp < before+28740 || idleExp > after+28800 {
+			t.Fatalf("hosted web refresh idle exp %d outside 8 h ceiling [%d..%d]", idleExp, before+28740, after+28800)
+		}
+		if absExp < before+86340 || absExp > after+86400 {
+			t.Fatalf("hosted web refresh abs_exp %d outside 24 h ceiling [%d..%d]", absExp, before+86340, after+86400)
+		}
+
+		// Refresh via KyIdentity rotates the refresh token and preserves abs_exp unchanged.
+		rr, err := refresh(r2, *signed.RefreshToken)
+		if err != nil || rr.code != 200 {
+			t.Fatalf("hosted web SSO refresh: %v %d %s", err, rr.code, rr.body)
+		}
+		var refreshed tokenAnswer
+		rr.json(t, &refreshed)
+		if refreshed.RefreshToken == nil {
+			t.Fatalf("hosted refresh returned no refresh_token: %s", rr.body)
+		}
+		refClaims2 := decodePayload(*refreshed.RefreshToken)
+		if gotAbs := intClaim(refClaims2, "abs_exp"); gotAbs != absExp {
+			t.Fatalf("hosted refresh changed abs_exp from %d to %d", absExp, gotAbs)
+		}
+		if gotIdle := intClaim(refClaims2, "exp"); gotIdle > time.Now().Unix()+28800 || gotIdle > absExp {
+			t.Fatalf("hosted refresh idle exp %d exceeded 8 h or abs_exp %d", gotIdle, absExp)
+		}
+
+		// Plant a known device token and verify boundary refusals: idle expired, abs_exp expired, missing abs_exp.
+		devTok := "rt-ceiling-" + bob.uuid
+		e.exec(t, "UPDATE devices SET refresh_token = $3 WHERE uuid = $1 AND user_uuid = $2", bob.device(), bob.uuid, devTok)
+		now := time.Now().Unix()
+		for _, tc := range []struct {
+			name   string
+			claims map[string]any
+		}{
+			{"idle expired at boundary", map[string]any{
+				"nbf": now - 10, "exp": now, "abs_exp": now + 3600,
+				"iss": domain + "|login", "sub": "sso", "device_token": devTok,
+				"token": map[string]any{"Refresh": "unused-1"}, "tid": orgB,
+			}},
+			{"absolute cap reached at boundary", map[string]any{
+				"nbf": now - 10, "exp": now + 3600, "abs_exp": now,
+				"iss": domain + "|login", "sub": "sso", "device_token": devTok,
+				"token": map[string]any{"Refresh": "unused-2"}, "tid": orgB,
+			}},
+			{"missing abs_exp fails closed", map[string]any{
+				"nbf": now - 10, "exp": now + 3600,
+				"iss": domain + "|login", "sub": "sso", "device_token": devTok,
+				"token": map[string]any{"Refresh": "unused-3"}, "tid": orgB,
+			}},
+		} {
+			forged := signRS256(e.vaultKey, map[string]any{"alg": "RS256", "typ": "JWT"}, tc.claims)
+			if r, err := refresh(r1, forged); err != nil || r.code != 400 || bytes.Contains(r.body, []byte("access_token")) {
+				t.Fatalf("%s: want 400 invalid_grant, got %v %d %s", tc.name, err, r.code, r.body)
 			}
 		}
 	})
@@ -512,10 +613,18 @@ func TestLiveHostedJourney(t *testing.T) {
 		other := make([]byte, 32)
 		_, _ = rand.Read(other)
 		phone := signedIn(t, e.ssoSignIn(t, r2, alice.claims(), alice.device()+"-phone"))
+		live := make([]string, 0, 2)
 		for _, rt := range []*string{tok.RefreshToken, phone.RefreshToken} {
-			if r, err := refresh(r1, *rt); err != nil || r.code != 200 {
+			r, err := refresh(r1, *rt)
+			if err != nil || r.code != 200 {
 				t.Fatalf("refresh before the reset: %v %d %s", err, r.code, r.body)
 			}
+			var rotated tokenAnswer
+			r.json(t, &rotated)
+			if rotated.RefreshToken == nil {
+				t.Fatalf("refresh before the reset returned no refresh_token: %s", r.body)
+			}
+			live = append(live, *rotated.RefreshToken)
 		}
 		if r := reset(kitAuth(other, salt)); r.code != 403 {
 			t.Fatalf("reset with another kit's proof: want 403, got %d %s", r.code, r.body)
@@ -523,8 +632,8 @@ func TestLiveHostedJourney(t *testing.T) {
 		if r := reset(kitAuth(secret, salt)); r.code != 200 {
 			t.Fatalf("reset with the kit: %d %s", r.code, r.body)
 		}
-		for _, rt := range []*string{tok.RefreshToken, phone.RefreshToken} {
-			if r, err := refresh(r1, *rt); err != nil || r.code == 200 {
+		for _, rt := range live {
+			if r, err := refresh(r1, rt); err != nil || r.code == 200 {
 				t.Fatalf("a refresh token from before the reset still works: %v %d", err, r.code)
 			}
 		}

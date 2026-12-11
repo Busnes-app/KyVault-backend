@@ -963,7 +963,7 @@ async fn twofactor_auth(
                 // When a 2FA Remember token is used, check and validate this JWT token, if it is valid, just continue
                 // If it is invalid we need to trigger the 2FA Login prompt
                 Some(ref token)
-                    if !CONFIG.disable_2fa_remember()
+                    if !CONFIG.is_2fa_remember_disabled()
                         && (crypto::ct_eq(token, twofactor_code)
                             && auth::decode_2fa_remember(twofactor_code)
                                 .is_ok_and(|t| t.sub == device.uuid && t.user_uuid == user.uuid)) => {}
@@ -1025,7 +1025,7 @@ async fn twofactor_auth(
     TwoFactorIncomplete::mark_complete(&user.uuid, &device.uuid, conn).await?;
 
     let remember = data.two_factor_remember.unwrap_or(0);
-    let two_factor = if !CONFIG.disable_2fa_remember() && remember == 1 {
+    let two_factor = if !CONFIG.is_2fa_remember_disabled() && remember == 1 {
         Some(device.refresh_twofactor_remember())
     } else {
         None

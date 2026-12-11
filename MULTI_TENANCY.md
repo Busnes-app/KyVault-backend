@@ -93,6 +93,12 @@ Two processes share one PostgreSQL database:
   rotation, emergency takeover, organisation recovery and the kit reset) resets the security
   stamp, and `User::reset_security_stamp` rotates every device's refresh token, the acting
   device's too. An earlier refresh token then gets `400 invalid_grant`.
+- **Hosted session ceilings.** In multi-tenant mode `DISABLE_2FA_REMEMBER=true` is forced
+  unconditionally, `SSO_AUTH_ONLY_NOT_SESSION=true` is refused at startup, access tokens are
+  capped at 15 min, KyIdentity-backed SSO refresh sessions are capped at 8 h sliding idle /
+  24 h absolute for web, extension, and CLI clients (14 d idle / 30 d absolute for native
+  mobile/desktop clients), and `export_only` sessions stay capped at ≤ 15 min with no refresh
+  token. Single-tenant mode keeps upstream Vaultwarden lifetimes unchanged.
 
 ### Startup refuses to run multi-tenant without
 
@@ -100,8 +106,8 @@ A build compiled with the private `hosted` Cargo feature, whose `SSO_AUTHORITY` 
 `https://id.krotri.app` or `https://id.staging.krotri.app` (compiled in), or the test-only `kye2e`
 feature, which needs an `SSO_AUTHORITY` host ending with `.test`. The two features do not compile
 together. Public builds enable neither
-and refuse `TENANCY_MODE=multi` outright. Also an `https://` `SSO_AUTHORITY`, `KY_CELLS` (1–32 unique valid cell slugs `^[a-z][a-z0-9-]{1,31}$`, the grammar KyIdentity uses), `SSO_ENABLED=true`
-and `SSO_ONLY=true`, `SIGNUPS_ALLOWED=false`, an unset `ADMIN_TOKEN`, a PostgreSQL
+and refuse `TENANCY_MODE=multi` outright. Also an `https://` `SSO_AUTHORITY`, `KY_CELLS` (1–32 unique valid cell slugs `^[a-z][a-z0-9-]{1,31}$`, the grammar KyIdentity uses), `SSO_ENABLED=true`,
+`SSO_ONLY=true`, and `SSO_AUTH_ONLY_NOT_SESSION=false`, `SIGNUPS_ALLOWED=false`, an unset `ADMIN_TOKEN`, a PostgreSQL
 `DATABASE_URL`, an `s3://` `ATTACHMENTS_FOLDER`, `TENANCY_INTERNAL_API_SECRET` of at least
 64 characters with at least 10 distinct ones (`openssl rand -hex 32`), a private
 `TENANCY_INTERNAL_LISTEN`, `TENANCY_AUTHORITY_MAX_AGE_SECS` between 60 and 900, a

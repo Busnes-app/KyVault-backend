@@ -79,25 +79,52 @@ func (k *kyid) oidcRoutes(mux *http.ServeMux) {
 		}
 		k.mu.Lock()
 		defer k.mu.Unlock()
-		g, ok := k.codes[r.PostForm.Get("code")]
-		delete(k.codes, r.PostForm.Get("code"))
-		sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
-		if !ok || r.PostForm.Get("grant_type") != "authorization_code" || g.redirectURI != r.PostForm.Get("redirect_uri") ||
-			(g.challenge != "" && g.challenge != b64(sum[:])) {
-			writeJSON(w, 400, map[string]string{"error": "invalid_grant"})
-			return
+		switch r.PostForm.Get("grant_type") {
+		case "authorization_code":
+			g, ok := k.codes[r.PostForm.Get("code")]
+			delete(k.codes, r.PostForm.Get("code"))
+			sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
+			if !ok || g.redirectURI != r.PostForm.Get("redirect_uri") ||
+				(g.challenge != "" && g.challenge != b64(sum[:])) {
+				writeJSON(w, 400, map[string]string{"error": "invalid_grant"})
+				return
+			}
+			now := time.Now().Unix()
+			claims := map[string]any{"iss": issuer, "aud": g.authorizedFor, "iat": now, "exp": now + 900, "nonce": g.nonce}
+			for key, v := range g.claims {
+				claims[key] = v
+			}
+			at := randHex(24)
+			k.access[at] = g.claims
+			res := map[string]any{
+				"access_token": at, "token_type": "Bearer", "expires_in": 900,
+				"id_token": signRS256(k.logoutKey, map[string]any{"alg": "RS256", "typ": "JWT", "kid": "k1"}, claims),
+			}
+			if expOnly, _ := g.claims["export_only"].(bool); !expOnly {
+				rt := randHex(32)
+				k.refreshes[rt] = g.claims
+				res["refresh_token"] = rt
+			}
+			writeJSON(w, 200, res)
+		case "refresh_token":
+			oldRT := r.PostForm.Get("refresh_token")
+			claims, ok := k.refreshes[oldRT]
+			if !ok {
+				writeJSON(w, 400, map[string]string{"error": "invalid_grant"})
+				return
+			}
+			delete(k.refreshes, oldRT)
+			at := randHex(24)
+			newRT := randHex(32)
+			k.access[at] = claims
+			k.refreshes[newRT] = claims
+			writeJSON(w, 200, map[string]any{
+				"access_token": at, "token_type": "Bearer", "expires_in": 900,
+				"refresh_token": newRT,
+			})
+		default:
+			writeJSON(w, 400, map[string]string{"error": "unsupported_grant_type"})
 		}
-		now := time.Now().Unix()
-		claims := map[string]any{"iss": issuer, "aud": g.authorizedFor, "iat": now, "exp": now + 300, "nonce": g.nonce}
-		for key, v := range g.claims {
-			claims[key] = v
-		}
-		at := randHex(24)
-		k.access[at] = g.claims
-		writeJSON(w, 200, map[string]any{
-			"access_token": at, "token_type": "Bearer", "expires_in": 300,
-			"id_token": signRS256(k.logoutKey, map[string]any{"alg": "RS256", "typ": "JWT", "kid": "k1"}, claims),
-		})
 	})
 	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, r *http.Request) {
 		k.mu.Lock()

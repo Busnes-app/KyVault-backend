@@ -53,7 +53,7 @@ pub fn is_twofactor_provider_usable(provider_type: &TwoFactorType, provider_data
             CONFIG._enable_yubico() && CONFIG.yubico_client_id().is_some() && CONFIG.yubico_secret_key().is_some()
         }
         TwoFactorType::Webauthn => CONFIG.is_webauthn_2fa_supported(),
-        TwoFactorType::Remember => !CONFIG.disable_2fa_remember(),
+        TwoFactorType::Remember => !CONFIG.is_2fa_remember_disabled(),
         TwoFactorType::U2f
         | TwoFactorType::U2fRegisterChallenge
         | TwoFactorType::U2fLoginChallenge
