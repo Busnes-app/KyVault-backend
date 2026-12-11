@@ -66,6 +66,12 @@ struct Started {
 /// The `X-Ky-Step-Up` header: a confirmed challenge being spent.
 pub struct StepUpGrant(Option<String>);
 
+impl StepUpGrant {
+    pub const fn is_present(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for StepUpGrant {
     type Error = ();

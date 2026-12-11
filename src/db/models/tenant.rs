@@ -842,6 +842,80 @@ impl Tenant {
         .await
     }
 
+    /// Rolls back an unuploaded hosted attachment without a step-up grant, atomically under the
+    /// tenant lock that uploads take. If any upload or cleanup lease exists for its object key,
+    /// or `has_content` reports (or cannot disprove) a stored object, nothing is changed and
+    /// [`UnuploadedDelete::RequiresStepUp`] is returned.
+    pub fn delete_unuploaded_attachment_inner(
+        conn: &mut DbConnInner,
+        tid: &str,
+        att: &Attachment,
+        has_content: impl FnOnce(&str) -> bool,
+    ) -> Result<UnuploadedDelete, crate::Error> {
+        conn.transaction::<UnuploadedDelete, crate::Error, _>(|conn| {
+            let Some(tenant) = lock_tenant(conn, tid).map_res("Error locking tenant")? else {
+                err_code!("Tenant not found", 403);
+            };
+            let object_key = att.get_file_path_in_cell(Some(&tenant.home_region))?;
+
+            let att_row = || {
+                attachments::table
+                    .filter(attachments::id.eq(&att.id))
+                    .filter(attachments::cipher_uuid.eq(&att.cipher_uuid))
+                    .filter(attachments::tenant_id.eq(tid))
+            };
+            let exists: bool =
+                diesel::select(diesel::dsl::exists(att_row())).get_result(conn).map_res("Error checking attachment")?;
+            if !exists {
+                return Ok(UnuploadedDelete::NotFound);
+            }
+
+            let pending: bool = diesel::select(diesel::dsl::exists(
+                tenant_pending_deletions::table
+                    .filter(tenant_pending_deletions::tenant_id.eq(tid))
+                    .filter(tenant_pending_deletions::storage_kind.eq("attachment"))
+                    .filter(tenant_pending_deletions::object_key.eq(&object_key)),
+            ))
+            .get_result(conn)
+            .map_res("Error checking pending attachment work")?;
+            if pending || has_content(&object_key) {
+                return Ok(UnuploadedDelete::RequiresStepUp);
+            }
+
+            mark_storage_dirty(conn, tid).map_res("Error marking tenant storage")?;
+            diesel::delete(att_row()).execute(conn).map(drop).map_res("Error deleting attachment")?;
+            Ok(UnuploadedDelete::Deleted)
+        })
+    }
+
+    /// Rolls back an unuploaded hosted attachment without a step-up grant under the PostgreSQL
+    /// tenant lock; see [`Self::delete_unuploaded_attachment_inner`].
+    pub async fn delete_unuploaded_attachment(
+        tenant_id: &str,
+        att: &Attachment,
+        conn: &DbConn,
+    ) -> Result<UnuploadedDelete, crate::Error> {
+        let tid = tenant_id.to_owned();
+        let operator = crate::CONFIG.opendal_operator_for_path_type(&crate::config::PathType::Attachments).ok();
+        let handle = tokio::runtime::Handle::current();
+        conn.run(move |conn| {
+            if !is_postgresql(conn) {
+                err_code!("Hosted multi-tenant storage requires PostgreSQL", 503);
+            }
+            Self::delete_unuploaded_attachment_inner(conn, &tid, att, |key| {
+                let Some(ref op) = operator else {
+                    return true;
+                };
+                handle
+                    .block_on(tokio::time::timeout(std::time::Duration::from_secs(5), op.exists(key)))
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(true)
+            })
+        })
+        .await
+    }
+
     /// Transactionally locks the tenant, validates active status/region/authority freshness,
     /// enforces active cipher count quota on create/restore, checks positive byte deltas against
     /// the tenant's active storage growth grant, and persists `cipher` together with the file name
@@ -1280,6 +1354,18 @@ fn sum_to_i64(sum: Option<BigDecimal>) -> i64 {
 /// Flags a usage change so `storage_prepare` reports the tenant even if it is not otherwise reporting.
 pub fn mark_storage_dirty(conn: &mut DbConnInner, tid: &str) -> QueryResult<()> {
     diesel::update(tenants::table.find(tid)).set(tenants::storage_dirty.eq(true)).execute(conn).map(drop)
+}
+
+/// Outcome of trying to roll back an unuploaded hosted attachment without a step-up grant.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnuploadedDelete {
+    /// No upload or cleanup lease existed and object storage confirmed no object; row deleted.
+    Deleted,
+    /// An upload or cleanup lease exists, or object storage has (or cannot disprove) an object;
+    /// nothing was changed and the caller must require a step-up grant.
+    RequiresStepUp,
+    /// Attachment row no longer exists for this cipher and tenant.
+    NotFound,
 }
 
 /// What abandoning a failed upload did with its object.

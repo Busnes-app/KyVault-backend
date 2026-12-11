@@ -4324,4 +4324,163 @@ mod tests {
         attachment(c, "att", "c1", "t1");
         assert!(begin(c, "att", 100).is_err());
     }
+
+    #[test]
+    fn unuploaded_delete_refuses_while_upload_or_cleanup_lease_exists() {
+        use crate::db::models::UnuploadedDelete;
+
+        let c = &mut test_sqlite_conn();
+        v2_setup(c, &["att"], 5_000);
+        let att = v2_att("att");
+        let key = att.get_file_path_in_cell(Some(&tenant(c, "t1").home_region)).unwrap();
+
+        // Upload lease active, object not yet in storage: must require step-up and touch nothing.
+        let lease = begin(c, "att", 1_100).unwrap();
+        let mut probed = false;
+        let res = Tenant::delete_unuploaded_attachment_inner(c, "t1", &att, |_| {
+            probed = true;
+            false
+        })
+        .unwrap();
+        assert_eq!(res, UnuploadedDelete::RequiresStepUp);
+        assert!(!probed, "an active lease decides without probing storage");
+        assert_eq!(attachments::table.find("att").count().get_result::<i64>(c).unwrap(), 1);
+        assert_eq!(tenant_pending_deletions::table.count().get_result::<i64>(c).unwrap(), 1);
+        Tenant::finalize_v2_attachment_upload_inner(
+            c,
+            "t1",
+            &att,
+            1_100,
+            lease.reserved_bytes,
+            Some(lease.access_epoch),
+            Some(&lease.pending_cleanup_id),
+            NOW,
+        )
+        .unwrap();
+
+        // Cleanup lease active, object already gone: must still require step-up.
+        let cleanup_row = TenantPendingDeletion {
+            id: "pd-cleanup-att".to_owned(),
+            tenant_id: "t1".to_owned(),
+            user_uuid: None,
+            storage_kind: "attachment".to_owned(),
+            object_key: key,
+            attempts: 0,
+            last_error: None,
+            reserved_bytes: 0,
+            created_at: naive(NOW),
+        };
+        diesel::insert_into(tenant_pending_deletions::table).values(&cleanup_row).execute(c).unwrap();
+        assert_eq!(
+            Tenant::delete_unuploaded_attachment_inner(c, "t1", &att, |_| false).unwrap(),
+            UnuploadedDelete::RequiresStepUp
+        );
+        assert_eq!(attachments::table.find("att").count().get_result::<i64>(c).unwrap(), 1);
+        diesel::delete(tenant_pending_deletions::table.find("pd-cleanup-att")).execute(c).unwrap();
+
+        // No lease, but object exists (e.g. an upload finished before the lock): must require step-up.
+        assert_eq!(
+            Tenant::delete_unuploaded_attachment_inner(c, "t1", &att, |_| true).unwrap(),
+            UnuploadedDelete::RequiresStepUp
+        );
+        assert_eq!(attachments::table.find("att").count().get_result::<i64>(c).unwrap(), 1);
+
+        // No lease and no stored object: rolls back freely and marks storage dirty.
+        exec(c, "UPDATE tenants SET storage_dirty = FALSE WHERE id = 't1'");
+        assert_eq!(
+            Tenant::delete_unuploaded_attachment_inner(c, "t1", &att, |_| false).unwrap(),
+            UnuploadedDelete::Deleted
+        );
+        assert_eq!(attachments::table.find("att").count().get_result::<i64>(c).unwrap(), 0);
+        assert!(tenant(c, "t1").storage_dirty);
+        assert_eq!(tenant_pending_deletions::table.count().get_result::<i64>(c).unwrap(), 0);
+
+        // Already deleted.
+        assert_eq!(
+            Tenant::delete_unuploaded_attachment_inner(c, "t1", &att, |_| false).unwrap(),
+            UnuploadedDelete::NotFound
+        );
+    }
+
+    #[test]
+    fn concurrent_v2_upload_blocks_no_grant_attachment_delete() {
+        use std::sync::{Arc, Barrier};
+
+        use crate::db::{models::UnuploadedDelete, test_sqlite_conn_at};
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("kyvault-stepup-race-{}", get_uuid())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let db_url = dir.0.join("vault.sqlite3").to_string_lossy().into_owned();
+        let store_root = dir.0.join("objects");
+        std::fs::create_dir_all(&store_root).unwrap();
+
+        let mut setup = test_sqlite_conn_at(&db_url);
+        v2_setup(&mut setup, &["att-race"], 5_000);
+        let att = v2_att("att-race");
+        let object_key = att.get_file_path_in_cell(Some(REGION)).unwrap();
+        let object_path = store_root.join(&object_key);
+
+        let upload_started = Arc::new(Barrier::new(2));
+        let delete_tried = Arc::new(Barrier::new(2));
+
+        let del_db = db_url;
+        let del_store = store_root.clone();
+        let b_start = Arc::clone(&upload_started);
+        let b_done = Arc::clone(&delete_tried);
+        let deleter = std::thread::spawn(move || {
+            let mut del_conn = test_sqlite_conn_at(&del_db);
+            let del_att = v2_att("att-race");
+            b_start.wait();
+            // Upload lease is active, object has not landed yet: delete without grant must refuse.
+            let res = Tenant::delete_unuploaded_attachment_inner(&mut del_conn, "t1", &del_att, |k| {
+                del_store.join(k).exists()
+            });
+            b_done.wait();
+            res
+        });
+
+        let lease = Tenant::begin_v2_attachment_upload_inner(
+            &mut setup,
+            "t1",
+            Some(UserId::from("u1".to_owned())),
+            &att,
+            128,
+            900,
+            &cells(),
+            NOW,
+        )
+        .unwrap();
+        upload_started.wait();
+        delete_tried.wait();
+        assert_eq!(deleter.join().unwrap().unwrap(), UnuploadedDelete::RequiresStepUp);
+
+        std::fs::create_dir_all(object_path.parent().unwrap()).unwrap();
+        std::fs::write(&object_path, vec![0xCDu8; 128]).unwrap();
+        Tenant::finalize_v2_attachment_upload_inner(
+            &mut setup,
+            "t1",
+            &att,
+            128,
+            lease.reserved_bytes,
+            Some(lease.access_epoch),
+            Some(&lease.pending_cleanup_id),
+            NOW,
+        )
+        .unwrap();
+
+        assert_eq!(
+            attachments::table.find("att-race").select(attachments::file_size).first::<i64>(&mut setup).unwrap(),
+            128
+        );
+        assert!(object_path.exists());
+        assert_eq!(tenant(&mut setup, "t1").storage_reserved_bytes, 0);
+        assert_eq!(tenant_pending_deletions::table.count().get_result::<i64>(&mut setup).unwrap(), 0);
+    }
 }

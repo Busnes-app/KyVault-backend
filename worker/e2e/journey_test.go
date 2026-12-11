@@ -719,6 +719,89 @@ func TestLiveHostedJourney(t *testing.T) {
 		if r := call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+pending, bearer(tok), nil); r.code != 200 {
 			t.Fatalf("rollback of an unuploaded attachment: %d %s", r.code, r.body)
 		}
+		// An attachment with an upload or cleanup lease cannot be deleted without a grant, even if
+		// the lease lands after the delete's initial storage probe.
+		inFlight := attach()
+		inFlightKey := strings.TrimPrefix(attachmentKey(cellA, orgA, four, inFlight), "attachments/")
+		leaseID := "e2e-upload-lease-" + inFlight
+		tx, err := e.db.Begin(context.Background())
+		must(t, err)
+		var lockedID string
+		must(t, tx.QueryRow(context.Background(), "SELECT id FROM tenants WHERE id = $1 FOR UPDATE", orgA).Scan(&lockedID))
+		_, err = tx.Exec(context.Background(), `INSERT INTO tenant_pending_deletions
+			(id, tenant_id, user_uuid, storage_kind, object_key, attempts, last_error, reserved_bytes, created_at)
+			VALUES ($1, $2, $3, 'attachment', $4, 0, 'upload_in_flight', 0, NOW() AT TIME ZONE 'UTC')`,
+			leaseID, orgA, alice.uuid, inFlightKey)
+		must(t, err)
+		raced := e.commitWhenBlocked(t, tx, func() (resp, error) {
+			return callErr("DELETE", r1+"/api/ciphers/"+four+"/attachment/"+inFlight, bearer(tok), nil)
+		})
+		refusedChallenge(t, raced)
+		if e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", inFlight) != 1 {
+			t.Fatal("delete without grant removed an attachment with an in-flight upload lease")
+		}
+		if e.num(t, "SELECT count(*) FROM tenant_pending_deletions WHERE object_key = $1", inFlightKey) != 1 {
+			t.Fatal("delete without grant queued cleanup while an upload lease was active")
+		}
+		// A pending cleanup lease also refuses no-grant delete.
+		tx2, err := e.db.Begin(context.Background())
+		must(t, err)
+		must(t, tx2.QueryRow(context.Background(), "SELECT id FROM tenants WHERE id = $1 FOR UPDATE", orgA).Scan(&lockedID))
+		_, err = tx2.Exec(context.Background(), "UPDATE tenant_pending_deletions SET last_error = NULL WHERE id = $1", leaseID)
+		must(t, err)
+		racedCleanup := e.commitWhenBlocked(t, tx2, func() (resp, error) {
+			return callErr("POST", r2+"/api/ciphers/"+four+"/attachment/"+inFlight+"/delete", bearer(tok), nil)
+		})
+		refusedChallenge(t, racedCleanup)
+		if e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", inFlight) != 1 {
+			t.Fatal("delete without grant removed an attachment with a pending cleanup lease")
+		}
+		e.exec(t, "DELETE FROM tenant_pending_deletions WHERE id = $1", leaseID)
+		if r := uploadAttachment(t, r1, tok, four, inFlight, 64); r.code != 200 {
+			t.Fatalf("upload after refused delete: %d %s", r.code, r.body)
+		}
+		// Live concurrent HTTP race: upload in flight on r1 vs delete without grant on r2.
+		for i := range 3 {
+			concurrent := attach()
+			cKey := attachmentKey(cellA, orgA, four, concurrent)
+			type callRes struct {
+				r   resp
+				err error
+			}
+			upCh := make(chan callRes, 1)
+			delCh := make(chan callRes, 1)
+			go func() {
+				r, err := callErrUpload(r1, tok, four, concurrent, 64)
+				upCh <- callRes{r, err}
+			}()
+			go func() {
+				r, err := callErr("DELETE", r2+"/api/ciphers/"+four+"/attachment/"+concurrent, bearer(tok), nil)
+				delCh <- callRes{r, err}
+			}()
+			up, del := <-upCh, <-delCh
+			must(t, up.err)
+			must(t, del.err)
+			if del.r.code == 200 {
+				if up.r.code == 200 {
+					t.Fatalf("race %d: both upload and ungranted delete succeeded", i)
+				}
+				if obj, err := s3Do(http.MethodGet, cKey, "", nil); err != nil || obj.code != 404 {
+					t.Fatalf("race %d: ungranted delete won but object exists: err=%v code=%d", i, err, obj.code)
+				}
+			} else {
+				refusedChallenge(t, del.r)
+				if up.r.code != 200 {
+					t.Fatalf("race %d: delete refused (%d) yet upload failed (%d %s)", i, del.r.code, up.r.code, up.r.body)
+				}
+				if e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", concurrent) != 1 {
+					t.Fatalf("race %d: attachment row missing after winning upload", i)
+				}
+				if e.num(t, "SELECT count(*) FROM tenant_pending_deletions WHERE object_key = $1",
+					strings.TrimPrefix(cKey, "attachments/")) != 0 {
+					t.Fatalf("race %d: cleanup queued for winning upload", i)
+				}
+			}
+		}
 		stored := attach()
 		if r := uploadAttachment(t, r1, tok, four, stored, 64); r.code != 200 {
 			t.Fatalf("upload: %d %s", r.code, r.body)

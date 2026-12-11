@@ -309,6 +309,16 @@ pub async fn cancel_upload(user: &User, pending_id: &str, conn: &DbConn) {
     }
 }
 
+/// Rolls back an unuploaded hosted attachment without a step-up grant, atomically under the
+/// tenant lock that uploads take.
+pub async fn delete_unuploaded_attachment(
+    user: &User,
+    att: &Attachment,
+    conn: &DbConn,
+) -> Result<crate::db::models::UnuploadedDelete, crate::Error> {
+    Tenant::delete_unuploaded_attachment(require_user_tenant(user)?, att, conn).await
+}
+
 /// Saves an attachment row; in multi-tenant mode it also verifies `expected_epoch`, releases
 /// `reserved` upload bytes, and deletes `clear_pending_id` (if any) in the same transaction.
 /// On error nothing is released and any staged cleanup row stays pending.

@@ -29,8 +29,8 @@ use crate::{
         models::{
             Archive, Attachment, AttachmentId, Cipher, CipherId, CipherRevision, Collection, CollectionCipher,
             CollectionGroup, CollectionId, CollectionUser, EventType, Favorite, Folder, FolderCipher, FolderId, Group,
-            KeyId, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType, Send, User,
-            UserId,
+            KeyId, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType, Send,
+            UnuploadedDelete, User, UserId,
         },
     },
     util::{NumberOrString, deser_opt_nonempty_str, format_date, save_temp_file},
@@ -2562,27 +2562,53 @@ async fn delete_cipher_attachment_by_id(
         err!("Cipher doesn't exist")
     };
 
+    if CONFIG.is_multi_tenant() {
+        crate::tenancy::ensure_same_tenant(
+            headers.user.tenant_id.as_deref(),
+            cipher.tenant_id.as_deref(),
+            "delete_attachment_cipher",
+        )?;
+        crate::tenancy::ensure_same_tenant(
+            headers.user.tenant_id.as_deref(),
+            attachment.tenant_id.as_deref(),
+            "delete_attachment_att",
+        )?;
+    }
+
     if !cipher.is_write_accessible_to_user(&headers.user.uuid, conn).await {
         err!("Cipher cannot be deleted by user")
     }
 
-    // An attachment whose upload never landed holds nothing, so clients may roll it back freely.
+    let mut deleted = false;
     if let Some(grant) = grant
         && CONFIG.is_multi_tenant()
-        && attachment_has_content(&attachment, conn).await
     {
-        step_up::require(
-            format!("attachment.delete:{cipher_id}:{attachment_id}"),
-            grant,
-            &headers.user.uuid,
-            &headers.device.uuid,
-            conn,
-        )
-        .await?;
+        // An attachment whose upload never started holds nothing, so clients may roll it back
+        // without a grant. Probe storage first to avoid locking the tenant on normal deletes, then
+        // decide and delete atomically under the upload lock so an in-flight upload cannot be raced.
+        if !grant.is_present() && !attachment_has_content(&attachment, conn).await {
+            match crate::tenancy::delete_unuploaded_attachment(&headers.user, &attachment, conn).await? {
+                UnuploadedDelete::Deleted => deleted = true,
+                UnuploadedDelete::NotFound => err!("Attachment doesn't exist"),
+                UnuploadedDelete::RequiresStepUp => {}
+            }
+        }
+        if !deleted {
+            step_up::require(
+                format!("attachment.delete:{cipher_id}:{attachment_id}"),
+                grant,
+                &headers.user.uuid,
+                &headers.device.uuid,
+                conn,
+            )
+            .await?;
+        }
     }
 
-    // Delete attachment
-    attachment.delete(conn).await?;
+    if !deleted {
+        // Delete attachment
+        attachment.delete(conn).await?;
+    }
     nt.send_cipher_update(
         UpdateType::SyncCipherUpdate,
         &cipher,
