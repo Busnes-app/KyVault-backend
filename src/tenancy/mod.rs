@@ -302,6 +302,13 @@ pub async fn abandon_upload(user: &User, pending_id: &str, att: &Attachment, v2:
     }
 }
 
+/// Cancels an upload lease that wrote nothing, without queuing its object for deletion.
+pub async fn cancel_upload(user: &User, pending_id: &str, conn: &DbConn) {
+    if let Ok(tid) = require_user_tenant(user) {
+        Tenant::cancel_upload(tid, pending_id, conn).await;
+    }
+}
+
 /// Saves an attachment row; in multi-tenant mode it also verifies `expected_epoch`, releases
 /// `reserved` upload bytes, and deletes `clear_pending_id` (if any) in the same transaction.
 /// On error nothing is released and any staged cleanup row stays pending.

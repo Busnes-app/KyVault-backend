@@ -746,6 +746,35 @@ impl Tenant {
         })
     }
 
+    /// Cancels an upload lease that wrote nothing: returns its reservation and removes only its
+    /// in-flight row. Unlike an abandon it queues no object deletion and keeps the attachment row,
+    /// since the object at that key belongs to an upload that already finished.
+    pub fn cancel_upload_inner(conn: &mut DbConnInner, tid: &str, pending_id: &str) -> QueryResult<()> {
+        conn.transaction(|conn| {
+            if lock_tenant(conn, tid)?.is_none() {
+                return Ok(());
+            }
+            release_pending_reservations(conn, &[pending_id])?;
+            diesel::delete(
+                tenant_pending_deletions::table
+                    .filter(tenant_pending_deletions::tenant_id.eq(tid))
+                    .filter(tenant_pending_deletions::id.eq(pending_id))
+                    .filter(
+                        tenant_pending_deletions::last_error.eq(Some(crate::tenancy::ops::UPLOAD_IN_FLIGHT_MARKER)),
+                    ),
+            )
+            .execute(conn)
+            .map(drop)
+        })
+    }
+
+    pub async fn cancel_upload(tenant_id: &str, pending_id: &str, conn: &DbConn) {
+        let (tid, pid) = (tenant_id.to_owned(), pending_id.to_owned());
+        if let Err(e) = conn.run(move |conn| Self::cancel_upload_inner(conn, &tid, &pid)).await {
+            error!("Failed to cancel upload {pending_id}: {e}");
+        }
+    }
+
     /// Abandons a failed hosted upload; see [`Self::abandon_upload_inner`].
     pub async fn abandon_upload(tenant_id: &str, pending_id: &str, att: &Attachment, v2: bool, conn: &DbConn) {
         let tid = tenant_id.to_owned();

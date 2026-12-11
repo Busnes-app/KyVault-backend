@@ -1772,8 +1772,8 @@ async fn save_attachment(
     if let (Some(pid), Some(att)) = (pending_cleanup_id.as_deref(), &attachment)
         && attachment_has_content(att, &conn).await
     {
-        // Not `abandon_upload`: that deletes the object (or, for v2, the row) the first upload owns.
-        crate::tenancy::abandon_upload(&headers.user, pid, att, false, &conn).await;
+        // Not `abandon_upload`: that hands the finished upload's object to the cleanup worker.
+        crate::tenancy::cancel_upload(&headers.user, pid, &conn).await;
         err_code!("Attachment was already uploaded", Status::Conflict.code)
     }
     if let Err(e) = save_temp_file(&PathType::Attachments, &storage_path, data.data, true).await {

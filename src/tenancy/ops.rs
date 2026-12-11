@@ -3456,8 +3456,11 @@ mod tests {
             item.data = format!("v{n:02}");
             Tenant::save_hosted_import_inner(c, "t1", &[item], &[], always, 900, &served, 10, NOW).unwrap();
         }
-        let held: Vec<String> =
-            crate::db::models::CipherRevision::find_by_cipher_tx(c, "c1").into_iter().map(|r| r.data).collect();
+        let held: Vec<String> = crate::db::models::CipherRevision::live_tx(c, &CipherId::from("c1".to_owned()), NOW)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.data)
+            .collect();
         assert_eq!(held, ["v06", "v05", "v04", "v03", "v02"]);
     }
 
@@ -4223,6 +4226,46 @@ mod tests {
         // A second abandon leaves the already queued row alone.
         assert_eq!(abandon(c), Abandoned::LeftAlone);
         assert_eq!(cleanup_pending(c, None, &cells(), NOW).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn a_cancelled_retry_lease_leaves_the_finished_upload_alone() {
+        let c = &mut test_sqlite_conn();
+        v2_setup(c, &["att"], 5_000);
+
+        let lease = begin(c, "att", 1_100).unwrap();
+        Tenant::cancel_upload_inner(c, "t1", &lease.pending_cleanup_id).unwrap();
+        // Reservation back, nothing for the worker to delete, the attachment row kept.
+        assert_eq!(tenant(c, "t1").storage_reserved_bytes, 0);
+        assert!(cleanup_pending(c, None, &cells(), NOW).unwrap().items.is_empty());
+        assert_eq!(tenant_pending_deletions::table.count().get_result::<i64>(c).unwrap(), 0);
+        assert_eq!(attachments::table.find("att").count().get_result::<i64>(c).unwrap(), 1);
+    }
+
+    #[test]
+    fn revisions_past_the_age_bound_are_neither_listed_nor_restorable() {
+        use crate::db::models::{CipherRevision, REVISION_MAX_AGE_SECS};
+
+        let c = &mut test_sqlite_conn();
+        active_tenant(c, "t1");
+        user(c, "u1", "t1", "sub1");
+        cipher(c, "c1", Some("u1"), None, "t1");
+        revision(c, "fresh", "c1", "t1");
+        revision(c, "old", "c1", "t1");
+        let born = DateTime::from_timestamp(NOW - REVISION_MAX_AGE_SECS - 60, 0).unwrap().naive_utc();
+        diesel::update(cipher_revisions::table.find("old"))
+            .set(cipher_revisions::created_at.eq(born))
+            .execute(c)
+            .unwrap();
+        diesel::update(cipher_revisions::table.find("fresh"))
+            .set(cipher_revisions::created_at.eq(naive(NOW)))
+            .execute(c)
+            .unwrap();
+        let cid = CipherId::from("c1".to_owned());
+        let listed: Vec<String> = CipherRevision::live_tx(c, &cid, NOW).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(listed, ["fresh"]);
+        assert!(CipherRevision::find_tx(c, "fresh", &cid, NOW).is_some());
+        assert!(CipherRevision::find_tx(c, "old", &cid, NOW).is_none());
     }
 
     #[test]

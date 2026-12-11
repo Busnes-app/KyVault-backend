@@ -149,34 +149,35 @@ impl CipherRevision {
             .map_res("Error pruning cipher revisions")
     }
 
-    /// Newest first.
-    pub async fn find_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> Vec<Self> {
-        db_run! { conn: {
-            cipher_revisions::table
-                .filter(cipher_revisions::cipher_uuid.eq(cipher_uuid))
-                .order(cipher_revisions::id.desc())
-                .load::<Self>(conn)
-                .expect("Error loading cipher revisions")
-        }}
-    }
-
-    #[cfg(test)]
-    pub fn find_by_cipher_tx(conn: &mut DbConnInner, cipher_uuid: &str) -> Vec<Self> {
+    /// The item's revisions that are still inside the age bound, newest first. Expired ones stay
+    /// hidden until the next write prunes them.
+    pub fn live_tx(conn: &mut DbConnInner, cipher_uuid: &CipherId, now_ts: i64) -> QueryResult<Vec<Self>> {
         cipher_revisions::table
             .filter(cipher_revisions::cipher_uuid.eq(cipher_uuid))
+            .filter(cipher_revisions::created_at.ge(ts(now_ts - REVISION_MAX_AGE_SECS)))
             .order(cipher_revisions::id.desc())
             .load(conn)
-            .unwrap()
+    }
+
+    pub fn find_tx(conn: &mut DbConnInner, id: &str, cipher_uuid: &CipherId, now_ts: i64) -> Option<Self> {
+        cipher_revisions::table
+            .filter(cipher_revisions::id.eq(id))
+            .filter(cipher_revisions::cipher_uuid.eq(cipher_uuid))
+            .filter(cipher_revisions::created_at.ge(ts(now_ts - REVISION_MAX_AGE_SECS)))
+            .first(conn)
+            .ok()
+    }
+
+    pub async fn find_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> Vec<Self> {
+        let cipher_uuid = cipher_uuid.clone();
+        conn.run(move |conn| Self::live_tx(conn, &cipher_uuid, Utc::now().timestamp()))
+            .await
+            .expect("Error loading cipher revisions")
     }
 
     pub async fn find(id: &str, cipher_uuid: &CipherId, conn: &DbConn) -> Option<Self> {
-        db_run! { conn: {
-            cipher_revisions::table
-                .filter(cipher_revisions::id.eq(id))
-                .filter(cipher_revisions::cipher_uuid.eq(cipher_uuid))
-                .first::<Self>(conn)
-                .ok()
-        }}
+        let (id, cipher_uuid) = (id.to_owned(), cipher_uuid.clone());
+        conn.run(move |conn| Self::find_tx(conn, &id, &cipher_uuid, Utc::now().timestamp())).await
     }
 
     pub async fn delete_all_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> EmptyResult {
