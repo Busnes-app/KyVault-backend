@@ -79,25 +79,52 @@ func (k *kyid) oidcRoutes(mux *http.ServeMux) {
 		}
 		k.mu.Lock()
 		defer k.mu.Unlock()
-		g, ok := k.codes[r.PostForm.Get("code")]
-		delete(k.codes, r.PostForm.Get("code"))
-		sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
-		if !ok || r.PostForm.Get("grant_type") != "authorization_code" || g.redirectURI != r.PostForm.Get("redirect_uri") ||
-			(g.challenge != "" && g.challenge != b64(sum[:])) {
-			writeJSON(w, 400, map[string]string{"error": "invalid_grant"})
-			return
+		switch r.PostForm.Get("grant_type") {
+		case "authorization_code":
+			g, ok := k.codes[r.PostForm.Get("code")]
+			delete(k.codes, r.PostForm.Get("code"))
+			sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
+			if !ok || g.redirectURI != r.PostForm.Get("redirect_uri") ||
+				(g.challenge != "" && g.challenge != b64(sum[:])) {
+				writeJSON(w, 400, map[string]string{"error": "invalid_grant"})
+				return
+			}
+			now := time.Now().Unix()
+			claims := map[string]any{"iss": issuer, "aud": g.authorizedFor, "iat": now, "exp": now + 900, "nonce": g.nonce}
+			for key, v := range g.claims {
+				claims[key] = v
+			}
+			at := randHex(24)
+			k.access[at] = g.claims
+			res := map[string]any{
+				"access_token": at, "token_type": "Bearer", "expires_in": 900,
+				"id_token": signRS256(k.logoutKey, map[string]any{"alg": "RS256", "typ": "JWT", "kid": "k1"}, claims),
+			}
+			if expOnly, _ := g.claims["export_only"].(bool); !expOnly {
+				rt := randHex(32)
+				k.refreshes[rt] = g.claims
+				res["refresh_token"] = rt
+			}
+			writeJSON(w, 200, res)
+		case "refresh_token":
+			oldRT := r.PostForm.Get("refresh_token")
+			claims, ok := k.refreshes[oldRT]
+			if !ok {
+				writeJSON(w, 400, map[string]string{"error": "invalid_grant"})
+				return
+			}
+			delete(k.refreshes, oldRT)
+			at := randHex(24)
+			newRT := randHex(32)
+			k.access[at] = claims
+			k.refreshes[newRT] = claims
+			writeJSON(w, 200, map[string]any{
+				"access_token": at, "token_type": "Bearer", "expires_in": 900,
+				"refresh_token": newRT,
+			})
+		default:
+			writeJSON(w, 400, map[string]string{"error": "unsupported_grant_type"})
 		}
-		now := time.Now().Unix()
-		claims := map[string]any{"iss": issuer, "aud": g.authorizedFor, "iat": now, "exp": now + 300, "nonce": g.nonce}
-		for key, v := range g.claims {
-			claims[key] = v
-		}
-		at := randHex(24)
-		k.access[at] = g.claims
-		writeJSON(w, 200, map[string]any{
-			"access_token": at, "token_type": "Bearer", "expires_in": 300,
-			"id_token": signRS256(k.logoutKey, map[string]any{"alg": "RS256", "typ": "JWT", "kid": "k1"}, claims),
-		})
 	})
 	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, r *http.Request) {
 		k.mu.Lock()
@@ -126,10 +153,15 @@ const webRedirect = domain + "/sso-connector.html"
 // then the authorization_code grant. It returns the token endpoint's answer.
 func (e *env) ssoSignIn(t *testing.T, base string, claims map[string]any, device string) resp {
 	t.Helper()
+	return e.ssoSignInAs(t, base, claims, device, "web", webRedirect, "10")
+}
+
+func (e *env) ssoSignInAs(t *testing.T, base string, claims map[string]any, device, client, redirect, deviceType string) resp {
+	t.Helper()
 	e.kyid.signIn(claims)
 	verifier := randHex(32)
 	sum := sha256.Sum256([]byte(verifier))
-	q := url.Values{"client_id": {"web"}, "redirect_uri": {webRedirect}, "response_type": {"code"},
+	q := url.Values{"client_id": {client}, "redirect_uri": {redirect}, "response_type": {"code"},
 		"scope": {"api offline_access"}, "state": {"client-" + randHex(8)},
 		"code_challenge": {b64(sum[:])}, "code_challenge_method": {"S256"}}
 	hop := func(u string, cookie string) *http.Response {
@@ -172,12 +204,16 @@ func (e *env) ssoSignIn(t *testing.T, base string, claims map[string]any, device
 	toClient, err := url.Parse(hop(base+back.RequestURI(), cookie).Header.Get("Location"))
 	must(t, err)
 	code := toClient.Query().Get("code")
-	if !strings.HasPrefix(toClient.String(), webRedirect+"?") || code == "" {
+	wantPrefix := redirect
+	if u, err := url.Parse(redirect); err == nil && u.Path == "" {
+		wantPrefix += "/"
+	}
+	if !strings.HasPrefix(toClient.String(), wantPrefix+"?") || code == "" {
 		t.Fatalf("oidc-signin redirected to %s", toClient)
 	}
 	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "code_verifier": {verifier},
-		"client_id": {"web"}, "redirect_uri": {webRedirect}, "scope": {"api offline_access"},
-		"device_identifier": {device}, "device_name": {"e2e"}, "device_type": {"10"}}
+		"client_id": {client}, "redirect_uri": {redirect}, "scope": {"api offline_access"},
+		"device_identifier": {device}, "device_name": {"e2e"}, "device_type": {deviceType}}
 	return call(t, "POST", base+"/identity/connect/token",
 		map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form.Encode()))
 }

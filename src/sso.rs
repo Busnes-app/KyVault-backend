@@ -1,6 +1,6 @@
 use std::{sync::LazyLock, time::Duration};
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use derive_more::{AsRef, Deref, Display, From, Into};
 use url::Url;
 
@@ -8,7 +8,10 @@ use crate::{
     CONFIG,
     api::ApiResult,
     auth,
-    auth::{AuthMethod, AuthTokens, BW_EXPIRATION, DEFAULT_REFRESH_VALIDITY, TokenWrapper},
+    auth::{
+        AuthMethod, AuthTokens, BW_EXPIRATION, DEFAULT_REFRESH_VALIDITY, HOSTED_ACCESS_MAX_VALIDITY,
+        HOSTED_REFRESH_ABSOLUTE, HOSTED_REFRESH_IDLE, TokenWrapper,
+    },
     db::{
         DbConn,
         models::{Device, OIDCAuthenticatedUser, SsoAuth, SsoUser, User},
@@ -20,8 +23,7 @@ pub static FAKE_SSO_IDENTIFIER: &str = "00000000-01DC-01DC-01DC-000000000000";
 
 static SSO_JWT_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|sso", CONFIG.domain_origin()));
 
-pub static SSO_AUTH_EXPIRATION: LazyLock<chrono::Duration> =
-    LazyLock::new(|| chrono::TimeDelta::try_minutes(10).unwrap());
+pub static SSO_AUTH_EXPIRATION: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_minutes(10).unwrap());
 
 #[derive(
     Clone,
@@ -120,7 +122,7 @@ pub fn encode_ssotoken_claims() -> String {
     let time_now = Utc::now();
     let claims = SsoTokenJwtClaims {
         nbf: time_now.timestamp(),
-        exp: (time_now + chrono::TimeDelta::try_minutes(2).unwrap()).timestamp(),
+        exp: (time_now + TimeDelta::try_minutes(2).unwrap()).timestamp(),
         iss: SSO_JWT_ISSUER.to_string(),
         sub: "vaultwarden".to_owned(),
     };
@@ -313,7 +315,10 @@ pub async fn exchange_code(
             .any(|r| r.eq_ignore_ascii_case("admin") || r.eq_ignore_ascii_case("staff_admin"));
 
     let refresh_token = token_response.refresh_token().map(openidconnect::RefreshToken::secret);
-    if refresh_token.is_none() && CONFIG.sso_scopes_vec().contains(&"offline_access".to_owned()) {
+    if refresh_token.is_none()
+        && !(CONFIG.is_multi_tenant() && export_only)
+        && CONFIG.sso_scopes_vec().contains(&"offline_access".to_owned())
+    {
         error!("Scope offline_access is present but response contain no refresh_token");
     }
 
@@ -348,6 +353,237 @@ pub async fn exchange_code(
     Ok((sso_auth, authenticated_user))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostedSessionPolicy {
+    abs_exp: i64,
+}
+
+impl HostedSessionPolicy {
+    /// Without server-verifiable client/device attestation, every hosted SSO client (including
+    /// desktop and mobile) receives the 8 h idle / 24 h absolute ceiling.
+    fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            abs_exp: (now + *HOSTED_REFRESH_ABSOLUTE).timestamp(),
+        }
+    }
+
+    fn idle_cap(self) -> TimeDelta {
+        let _ = self;
+        *HOSTED_REFRESH_IDLE
+    }
+
+    fn abs_cap(self) -> TimeDelta {
+        let _ = self;
+        *HOSTED_REFRESH_ABSOLUTE
+    }
+}
+
+/// Enforces strict idle and absolute expiry boundaries for hosted multi-tenant refresh tokens.
+/// Fails closed if `abs_exp` is missing or either boundary has been reached (no extra leeway).
+pub fn validate_hosted_refresh_claims(refresh_claims: &auth::RefreshJwtClaims, now_ts: i64) -> ApiResult<i64> {
+    if refresh_claims.sub != AuthMethod::Sso {
+        err_silent!("Only SSO refresh tokens are permitted in hosted multi-tenant mode");
+    }
+    if refresh_claims.export_only.unwrap_or(false) {
+        err_code!("Export-only sessions cannot refresh ordinary vault tokens", 403);
+    }
+    let Some(abs_exp) = refresh_claims.abs_exp else {
+        err_silent!("Refresh token missing absolute expiry");
+    };
+    if now_ts >= refresh_claims.exp {
+        err_silent!("Refresh token expired (idle timeout)");
+    }
+    if now_ts >= abs_exp {
+        err_silent!("Refresh token expired (absolute session limit)");
+    }
+    Ok(abs_exp)
+}
+
+fn clamp_access_window(
+    ap_nbf: i64,
+    ap_exp: i64,
+    now: DateTime<Utc>,
+    multi_tenant: bool,
+    abs_exp: Option<i64>,
+) -> ApiResult<(i64, i64)> {
+    if !multi_tenant {
+        return Ok((ap_nbf, ap_exp));
+    }
+    let now_ts = now.timestamp();
+    let mut max_exp = (now + *HOSTED_ACCESS_MAX_VALIDITY).timestamp();
+    if let Some(abs_exp) = abs_exp {
+        max_exp = max_exp.min(abs_exp);
+    }
+    let exp = ap_exp.min(max_exp);
+    if exp <= now_ts {
+        err_silent!("Access token has expired under hosted session ceiling");
+    }
+    if ap_nbf >= exp {
+        err_silent!("Access token not-before exceeds hosted session ceiling");
+    }
+    Ok((ap_nbf, exp))
+}
+
+fn compute_refresh_window(
+    idp_refresh_claims: Option<&BasicTokenClaims>,
+    now: DateTime<Utc>,
+    hosted_policy: Option<HostedSessionPolicy>,
+) -> ApiResult<(i64, i64, Option<i64>)> {
+    let now_ts = now.timestamp();
+    match hosted_policy {
+        None => match idp_refresh_claims {
+            Some(rp) => Ok((rp.nbf(), rp.exp, None)),
+            None => Ok((now_ts, (now + *DEFAULT_REFRESH_VALIDITY).timestamp(), None)),
+        },
+        Some(policy) => {
+            let mut abs_exp = policy.abs_exp.min((now + policy.abs_cap()).timestamp());
+            if let Some(rp) = idp_refresh_claims {
+                abs_exp = abs_exp.min(rp.exp);
+            }
+            if abs_exp <= now_ts {
+                err_silent!("Refresh token has reached its absolute session limit");
+            }
+            let mut idle_exp = (now + policy.idle_cap()).timestamp().min(abs_exp);
+            let nbf = match idp_refresh_claims {
+                Some(rp) => {
+                    idle_exp = idle_exp.min(rp.exp);
+                    rp.nbf()
+                }
+                None => now_ts,
+            };
+            if idle_exp <= now_ts {
+                err_silent!("Refresh token has expired");
+            }
+            if nbf >= idle_exp {
+                err_silent!("Refresh token not-before exceeds expiration");
+            }
+            Ok((nbf, idle_exp, Some(abs_exp)))
+        }
+    }
+}
+
+fn refresh_hosted_access_only_window(exp: i64, abs_exp: i64, now: DateTime<Utc>) -> ApiResult<i64> {
+    let clamped_exp = exp.min(abs_exp).min((now + *HOSTED_ACCESS_MAX_VALIDITY).timestamp());
+    let exp_limit = (now + *BW_EXPIRATION).timestamp();
+    if clamped_exp < exp_limit {
+        err_silent!("Access token is close to expiration but we have no refresh token");
+    }
+    Ok(clamped_exp)
+}
+
+fn decode_access_window(access_token: &str, expires_in: Option<Duration>, now: DateTime<Utc>) -> ApiResult<(i64, i64)> {
+    match (decode_token_claims("access_token", access_token), expires_in) {
+        (Ok(ap), _) => Ok((ap.nbf(), ap.exp)),
+        (Err(_), Some(exp)) => {
+            let exp_ts = TimeDelta::from_std(exp)
+                .ok()
+                .and_then(|delta| now.checked_add_signed(delta))
+                .map_or(i64::MAX, |dt| dt.timestamp());
+            Ok((now.timestamp(), exp_ts))
+        }
+        _ => err!("Non jwt access_token and empty expires_in"),
+    }
+}
+
+struct SsoTokenInput {
+    access_nbf: i64,
+    access_exp: i64,
+    access_token: String,
+    refresh_token: Option<(String, Option<BasicTokenClaims>)>,
+    client_id: Option<String>,
+    now: DateTime<Utc>,
+    multi_tenant: bool,
+    export_only: bool,
+    hosted_policy: Option<HostedSessionPolicy>,
+}
+
+fn build_sso_auth_tokens(device: &Device, user: &User, input: SsoTokenInput) -> ApiResult<AuthTokens> {
+    let SsoTokenInput {
+        access_nbf,
+        access_exp,
+        access_token,
+        refresh_token,
+        client_id,
+        now,
+        multi_tenant,
+        export_only,
+        hosted_policy,
+    } = input;
+
+    let refresh_token = if multi_tenant && export_only {
+        None
+    } else {
+        refresh_token
+    };
+
+    let (rt_nbf, rt_exp, rt_abs_exp, token, access_abs_cap) = if let Some((rt, idp_rt_claims)) = refresh_token {
+        let policy = if multi_tenant {
+            let Some(policy) = hosted_policy else {
+                err!("Hosted refresh token missing session ceiling policy");
+            };
+            Some(policy)
+        } else {
+            None
+        };
+        let (nbf, exp, abs_exp) = compute_refresh_window(idp_rt_claims.as_ref(), now, policy)?;
+        if idp_rt_claims.is_some() {
+            debug!("Refresh_payload: {idp_rt_claims:?}");
+        } else {
+            debug!("Non jwt refresh_token (expiration set to {exp})");
+        }
+        (nbf, exp, abs_exp, TokenWrapper::Refresh(rt), abs_exp)
+    } else {
+        debug!("No refresh_token present");
+        let access_cap = hosted_policy.map(|p| p.abs_exp);
+        let (acc_nbf, acc_exp) = clamp_access_window(access_nbf, access_exp, now, multi_tenant, access_cap)?;
+        let abs_exp = multi_tenant.then_some(acc_exp);
+        let mut access_claims =
+            auth::LoginJwtClaims::new(device, user, acc_nbf, acc_exp, AuthMethod::Sso.scope_vec(), client_id, now);
+        if multi_tenant && export_only {
+            access_claims.export_only = Some(true);
+        }
+        let refresh_claims = auth::RefreshJwtClaims {
+            nbf: access_claims.nbf,
+            exp: access_claims.exp,
+            iss: auth::JWT_LOGIN_ISSUER.to_string(),
+            sub: AuthMethod::Sso,
+            device_token: device.refresh_token.clone(),
+            token: Some(TokenWrapper::Access(access_token)),
+            tid: access_claims.tid.clone(),
+            export_only: access_claims.export_only,
+            abs_exp,
+        };
+        return Ok(AuthTokens {
+            refresh_claims,
+            access_claims,
+        });
+    };
+
+    let (acc_nbf, acc_exp) = clamp_access_window(access_nbf, access_exp, now, multi_tenant, access_abs_cap)?;
+    let mut access_claims =
+        auth::LoginJwtClaims::new(device, user, acc_nbf, acc_exp, AuthMethod::Sso.scope_vec(), client_id, now);
+    if multi_tenant && export_only {
+        access_claims.export_only = Some(true);
+    }
+
+    let refresh_claims = auth::RefreshJwtClaims {
+        nbf: rt_nbf,
+        exp: rt_exp,
+        iss: auth::JWT_LOGIN_ISSUER.to_string(),
+        sub: AuthMethod::Sso,
+        device_token: device.refresh_token.clone(),
+        token: Some(token),
+        tid: access_claims.tid.clone(),
+        export_only: access_claims.export_only,
+        abs_exp: rt_abs_exp,
+    };
+
+    Ok(AuthTokens {
+        refresh_claims,
+        access_claims,
+    })
+}
+
 // User has passed 2FA flow we can delete auth info from database
 pub async fn redeem(
     device: &Device,
@@ -369,100 +605,74 @@ pub async fn redeem(
         user_sso.save(conn).await?;
     }
 
-    let mut tokens = if CONFIG.sso_auth_only_not_session() {
-        AuthTokens::new(device, user, AuthMethod::Sso, client_id)
-    } else {
-        let now = Utc::now();
-
-        let (ap_nbf, ap_exp) =
-            match (decode_token_claims("access_token", &auth_user.access_token), auth_user.expires_in) {
-                (Ok(ap), _) => (ap.nbf(), ap.exp),
-                (Err(_), Some(exp)) => (now.timestamp(), (now + exp).timestamp()),
-                _ => err!("Non jwt access_token and empty expires_in"),
-            };
-
-        let access_claims =
-            auth::LoginJwtClaims::new(device, user, ap_nbf, ap_exp, AuthMethod::Sso.scope_vec(), client_id, now);
-
-        create_auth_tokens_impl(device, auth_user.refresh_token, access_claims, auth_user.access_token)?
-    };
-
-    // Only `ExportHeaders` admits these tokens, and the refresh grant refuses them.
-    if CONFIG.is_multi_tenant() && auth_user.export_only {
-        tokens.access_claims.export_only = Some(true);
-        tokens.refresh_claims.export_only = Some(true);
+    let multi_tenant = CONFIG.is_multi_tenant();
+    if !multi_tenant && CONFIG.sso_auth_only_not_session() {
+        return Ok(AuthTokens::new(device, user, AuthMethod::Sso, client_id));
     }
 
-    Ok(tokens)
+    let now = Utc::now();
+    let (access_nbf, access_exp) = decode_access_window(&auth_user.access_token, auth_user.expires_in, now)?;
+    let hosted_policy = (multi_tenant && !auth_user.export_only).then(|| HostedSessionPolicy::new(now));
+    let refresh_token = auth_user.refresh_token.map(|rt| {
+        let claims = decode_token_claims("refresh_token", &rt).ok();
+        (rt, claims)
+    });
+
+    build_sso_auth_tokens(
+        device,
+        user,
+        SsoTokenInput {
+            access_nbf,
+            access_exp,
+            access_token: auth_user.access_token,
+            refresh_token,
+            client_id,
+            now,
+            multi_tenant,
+            export_only: auth_user.export_only,
+            hosted_policy,
+        },
+    )
 }
 
 // We always return a refresh_token (with no refresh_token some secrets are not displayed in the web front).
 // If there is no SSO refresh_token, we keep the access_token to be able to call user_info to check for validity
-pub fn create_auth_tokens(
+fn create_auth_tokens_with_policy(
     device: &Device,
     user: &User,
     client_id: Option<String>,
     refresh_token: Option<String>,
     access_token: String,
     expires_in: Option<Duration>,
+    hosted_policy: Option<HostedSessionPolicy>,
 ) -> ApiResult<AuthTokens> {
-    if CONFIG.sso_auth_only_not_session() {
-        Ok(AuthTokens::new(device, user, AuthMethod::Sso, client_id))
-    } else {
-        let now = Utc::now();
-
-        let (ap_nbf, ap_exp) = match (decode_token_claims("access_token", &access_token), expires_in) {
-            (Ok(ap), _) => (ap.nbf(), ap.exp),
-            (Err(_), Some(exp)) => (now.timestamp(), (now + exp).timestamp()),
-            _ => err!("Non jwt access_token and empty expires_in"),
-        };
-
-        let access_claims =
-            auth::LoginJwtClaims::new(device, user, ap_nbf, ap_exp, AuthMethod::Sso.scope_vec(), client_id, now);
-
-        create_auth_tokens_impl(device, refresh_token, access_claims, access_token)
+    let multi_tenant = CONFIG.is_multi_tenant();
+    if !multi_tenant && CONFIG.sso_auth_only_not_session() {
+        return Ok(AuthTokens::new(device, user, AuthMethod::Sso, client_id));
     }
-}
 
-fn create_auth_tokens_impl(
-    device: &Device,
-    refresh_token: Option<String>,
-    access_claims: auth::LoginJwtClaims,
-    access_token: String,
-) -> ApiResult<AuthTokens> {
-    let (nbf, exp, token) = if let Some(rt) = refresh_token {
-        match decode_token_claims("refresh_token", &rt) {
-            Err(_) => {
-                let time_now = Utc::now();
-                let exp = (time_now + *DEFAULT_REFRESH_VALIDITY).timestamp();
-                debug!("Non jwt refresh_token (expiration set to {exp})");
-                (time_now.timestamp(), exp, TokenWrapper::Refresh(rt))
-            }
-            Ok(refresh_payload) => {
-                debug!("Refresh_payload: {refresh_payload:?}");
-                (refresh_payload.nbf(), refresh_payload.exp, TokenWrapper::Refresh(rt))
-            }
-        }
-    } else {
-        debug!("No refresh_token present");
-        (access_claims.nbf, access_claims.exp, TokenWrapper::Access(access_token))
-    };
+    let now = Utc::now();
+    let (access_nbf, access_exp) = decode_access_window(&access_token, expires_in, now)?;
+    let refresh_token = refresh_token.map(|rt| {
+        let claims = decode_token_claims("refresh_token", &rt).ok();
+        (rt, claims)
+    });
 
-    let refresh_claims = auth::RefreshJwtClaims {
-        nbf,
-        exp,
-        iss: auth::JWT_LOGIN_ISSUER.to_string(),
-        sub: AuthMethod::Sso,
-        device_token: device.refresh_token.clone(),
-        token: Some(token),
-        tid: access_claims.tid.clone(),
-        export_only: access_claims.export_only,
-    };
-
-    Ok(AuthTokens {
-        refresh_claims,
-        access_claims,
-    })
+    build_sso_auth_tokens(
+        device,
+        user,
+        SsoTokenInput {
+            access_nbf,
+            access_exp,
+            access_token,
+            refresh_token,
+            client_id,
+            now,
+            multi_tenant,
+            export_only: false,
+            hosted_policy,
+        },
+    )
 }
 
 // This endpoint is called in two case
@@ -474,6 +684,24 @@ pub async fn exchange_refresh_token(
     client_id: Option<String>,
     refresh_claims: auth::RefreshJwtClaims,
 ) -> ApiResult<AuthTokens> {
+    let multi_tenant = CONFIG.is_multi_tenant();
+    let now = Utc::now();
+    let hosted_policy = if multi_tenant {
+        let abs_exp = validate_hosted_refresh_claims(&refresh_claims, now.timestamp())?;
+        let policy = HostedSessionPolicy {
+            abs_exp,
+        };
+        let clamped_abs = policy.abs_exp.min((now + policy.abs_cap()).timestamp());
+        if clamped_abs <= now.timestamp() {
+            err_silent!("Refresh token has reached its absolute session limit");
+        }
+        Some(HostedSessionPolicy {
+            abs_exp: clamped_abs,
+        })
+    } else {
+        None
+    };
+
     let exp = refresh_claims.exp;
     match refresh_claims.token {
         Some(TokenWrapper::Refresh(refresh_token)) => {
@@ -481,36 +709,45 @@ pub async fn exchange_refresh_token(
             let (new_refresh_token, access_token, expires_in) =
                 Client::exchange_refresh_token(refresh_token.clone()).await?;
 
-            create_auth_tokens(
+            create_auth_tokens_with_policy(
                 device,
                 user,
                 client_id,
                 new_refresh_token.or(Some(refresh_token)),
                 access_token,
                 expires_in,
+                hosted_policy,
             )
         }
         Some(TokenWrapper::Access(access_token)) => {
             let now = Utc::now();
-            let exp_limit = (now + *BW_EXPIRATION).timestamp();
-
-            if exp < exp_limit {
-                err_silent!("Access token is close to expiration but we have no refresh token")
-            }
+            let next_exp = if let Some(policy) = hosted_policy {
+                refresh_hosted_access_only_window(exp, policy.abs_exp, now)?
+            } else {
+                let exp_limit = (now + *BW_EXPIRATION).timestamp();
+                if exp < exp_limit {
+                    err_silent!("Access token is close to expiration but we have no refresh token")
+                }
+                exp
+            };
 
             Client::check_validity(access_token.clone()).await?;
 
-            let access_claims = auth::LoginJwtClaims::new(
+            build_sso_auth_tokens(
                 device,
                 user,
-                now.timestamp(),
-                exp,
-                AuthMethod::Sso.scope_vec(),
-                client_id,
-                now,
-            );
-
-            create_auth_tokens_impl(device, None, access_claims, access_token)
+                SsoTokenInput {
+                    access_nbf: now.timestamp(),
+                    access_exp: next_exp,
+                    access_token,
+                    refresh_token: None,
+                    client_id,
+                    now,
+                    multi_tenant,
+                    export_only: false,
+                    hosted_policy,
+                },
+            )
         }
         None => err!("No token present while in SSO"),
     }
@@ -518,11 +755,386 @@ pub async fn exchange_refresh_token(
 
 #[cfg(test)]
 mod tests {
-    use super::OIDCIdentifier;
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    use super::{
+        BasicTokenClaims, HostedSessionPolicy, OIDCIdentifier, SsoTokenInput, build_sso_auth_tokens,
+        refresh_hosted_access_only_window, validate_hosted_refresh_claims,
+    };
+    use crate::{
+        auth::{
+            AuthMethod, DEFAULT_REFRESH_VALIDITY, HOSTED_ACCESS_MAX_VALIDITY, HOSTED_REFRESH_ABSOLUTE,
+            HOSTED_REFRESH_IDLE, TokenWrapper,
+        },
+        db::models::{Device, DeviceId, DeviceType, User},
+    };
+
+    fn test_user(tenant_id: Option<&str>) -> User {
+        let mut user = User::new("alice@example.test", Some("Alice".to_owned()));
+        user.tenant_id = tenant_id.map(str::to_owned);
+        user
+    }
+
+    fn test_device(user: &User, device_type: DeviceType) -> Device {
+        Device::new(DeviceId::from("dev-1".to_owned()), user.uuid.clone(), "device".to_owned(), device_type as i32)
+    }
+
+    fn t(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+    }
 
     #[test]
     fn single_tenant_identifier_keeps_upstream_format() {
         assert_eq!(OIDCIdentifier::new("https://id.example/", "sub").to_string(), "https://id.example//sub");
         assert_eq!(OIDCIdentifier::new("https://id.example", "sub").to_string(), "https://id.example/sub");
+    }
+
+    #[test]
+    fn hosted_web_refresh_caps_idle_slide_and_absolute_boundary() {
+        let user = test_user(Some("org-1"));
+        let device = test_device(&user, DeviceType::FirefoxBrowser);
+        let t0 = t(0);
+        let policy = HostedSessionPolicy::new(t0);
+
+        // Initial sign-in with opaque KyIdentity refresh token + oversized 2 h access token.
+        let initial = build_sso_auth_tokens(
+            &device,
+            &user,
+            SsoTokenInput {
+                access_nbf: t0.timestamp(),
+                access_exp: (t0 + TimeDelta::try_hours(2).unwrap()).timestamp(),
+                access_token: "at-1".to_owned(),
+                refresh_token: Some(("rt-opaque-1".to_owned(), None)),
+                client_id: Some("web".to_owned()),
+                now: t0,
+                multi_tenant: true,
+                export_only: false,
+                hosted_policy: Some(policy),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(initial.access_claims.exp, (t0 + *HOSTED_ACCESS_MAX_VALIDITY).timestamp());
+        assert_eq!(initial.refresh_claims.exp, (t0 + *HOSTED_REFRESH_IDLE).timestamp());
+        assert_eq!(initial.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
+        assert!(matches!(initial.refresh_claims.token, Some(TokenWrapper::Refresh(ref s)) if s == "rt-opaque-1"));
+
+        // Idle expiry exact boundary: valid 1 s before 8 h, refused at exactly 8 h.
+        let idle_boundary = (t0 + *HOSTED_REFRESH_IDLE).timestamp();
+        assert!(validate_hosted_refresh_claims(&initial.refresh_claims, idle_boundary - 1).is_ok());
+        assert!(validate_hosted_refresh_claims(&initial.refresh_claims, idle_boundary).is_err());
+
+        // Active refresh at t = 5 h slides idle to t = 13 h while keeping abs_exp fixed at t = 24 h.
+        let t5 = t(5 * 3600);
+        let abs = validate_hosted_refresh_claims(&initial.refresh_claims, t5.timestamp()).unwrap();
+        let after_t5 = build_sso_auth_tokens(
+            &device,
+            &user,
+            SsoTokenInput {
+                access_nbf: t5.timestamp(),
+                access_exp: (t5 + TimeDelta::try_minutes(15).unwrap()).timestamp(),
+                access_token: "at-2".to_owned(),
+                refresh_token: Some(("rt-opaque-2".to_owned(), None)),
+                client_id: Some("web".to_owned()),
+                now: t5,
+                multi_tenant: true,
+                export_only: false,
+                hosted_policy: Some(HostedSessionPolicy {
+                    abs_exp: abs,
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(after_t5.refresh_claims.exp, (t5 + *HOSTED_REFRESH_IDLE).timestamp());
+        assert_eq!(after_t5.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
+
+        // Active refresh at t = 12 h slides idle to t = 20 h, then refresh at t = 19 h clamps to abs_exp (24 h).
+        let t12 = t(12 * 3600);
+        let abs_at_12 = validate_hosted_refresh_claims(&after_t5.refresh_claims, t12.timestamp()).unwrap();
+        let after_t12 = build_sso_auth_tokens(
+            &device,
+            &user,
+            SsoTokenInput {
+                access_nbf: t12.timestamp(),
+                access_exp: (t12 + TimeDelta::try_minutes(15).unwrap()).timestamp(),
+                access_token: "at-3".to_owned(),
+                refresh_token: Some(("rt-opaque-3".to_owned(), None)),
+                client_id: Some("web".to_owned()),
+                now: t12,
+                multi_tenant: true,
+                export_only: false,
+                hosted_policy: Some(HostedSessionPolicy {
+                    abs_exp: abs_at_12,
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(after_t12.refresh_claims.exp, (t12 + *HOSTED_REFRESH_IDLE).timestamp());
+
+        let t19 = t(19 * 3600);
+        let abs_at_19 = validate_hosted_refresh_claims(&after_t12.refresh_claims, t19.timestamp()).unwrap();
+        let after_t19 = build_sso_auth_tokens(
+            &device,
+            &user,
+            SsoTokenInput {
+                access_nbf: t19.timestamp(),
+                access_exp: (t19 + TimeDelta::try_minutes(15).unwrap()).timestamp(),
+                access_token: "at-4".to_owned(),
+                refresh_token: Some(("rt-opaque-4".to_owned(), None)),
+                client_id: Some("web".to_owned()),
+                now: t19,
+                multi_tenant: true,
+                export_only: false,
+                hosted_policy: Some(HostedSessionPolicy {
+                    abs_exp: abs_at_19,
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(after_t19.refresh_claims.exp, (t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp());
+        assert_eq!(after_t19.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
+
+        // Refresh 2 minutes before the 24 h cap clamps even the 15-minute access token to 24 h.
+        let t_near_end = t(24 * 3600 - 120);
+        let near_end = build_sso_auth_tokens(
+            &device,
+            &user,
+            SsoTokenInput {
+                access_nbf: t_near_end.timestamp(),
+                access_exp: (t_near_end + TimeDelta::try_minutes(15).unwrap()).timestamp(),
+                access_token: "at-5".to_owned(),
+                refresh_token: Some(("rt-opaque-5".to_owned(), None)),
+                client_id: Some("web".to_owned()),
+                now: t_near_end,
+                multi_tenant: true,
+                export_only: false,
+                hosted_policy: Some(HostedSessionPolicy {
+                    abs_exp: abs_at_19,
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(near_end.access_claims.exp, (t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp());
+
+        // Absolute expiry exact boundary: valid 1 s before 24 h, refused at exactly 24 h.
+        let abs_boundary = (t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp();
+        assert!(validate_hosted_refresh_claims(&after_t19.refresh_claims, abs_boundary - 1).is_ok());
+        assert!(validate_hosted_refresh_claims(&after_t19.refresh_claims, abs_boundary).is_err());
+    }
+
+    #[test]
+    fn unattested_desktop_and_mobile_clients_receive_web_ceiling_and_no_native_claim() {
+        let user = test_user(Some("org-1"));
+        let t0 = t(0);
+
+        for (device_type, client_id) in [
+            (DeviceType::LinuxDesktop, "desktop"),
+            (DeviceType::WindowsDesktop, "desktop"),
+            (DeviceType::MacOsDesktop, "desktop"),
+            (DeviceType::Android, "mobile"),
+            (DeviceType::Ios, "mobile"),
+        ] {
+            let device = test_device(&user, device_type);
+            let tokens = build_sso_auth_tokens(
+                &device,
+                &user,
+                SsoTokenInput {
+                    access_nbf: t0.timestamp(),
+                    access_exp: (t0 + TimeDelta::try_hours(2).unwrap()).timestamp(),
+                    access_token: "at-unattested".to_owned(),
+                    refresh_token: Some(("rt-unattested".to_owned(), None)),
+                    client_id: Some(client_id.to_owned()),
+                    now: t0,
+                    multi_tenant: true,
+                    export_only: false,
+                    hosted_policy: Some(HostedSessionPolicy::new(t0)),
+                },
+            )
+            .unwrap();
+
+            assert_eq!(tokens.access_claims.exp, (t0 + *HOSTED_ACCESS_MAX_VALIDITY).timestamp());
+            assert_eq!(tokens.refresh_claims.exp, (t0 + *HOSTED_REFRESH_IDLE).timestamp());
+            assert_eq!(tokens.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
+
+            let claims_json = serde_json::to_value(&tokens.refresh_claims).unwrap();
+            assert!(
+                claims_json.get("native_session").is_none(),
+                "unattested {client_id} must not receive native_session claim"
+            );
+
+            // Enforces 8 h idle / 24 h absolute (strictly <= 14 d / 30 d).
+            assert!(
+                validate_hosted_refresh_claims(&tokens.refresh_claims, (t0 + *HOSTED_REFRESH_IDLE).timestamp())
+                    .is_err()
+            );
+            assert!(
+                validate_hosted_refresh_claims(&tokens.refresh_claims, (t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_never_loosens_shorter_idp_tokens_and_clamps_longer_jwt_refresh() {
+        let user = test_user(Some("org-1"));
+        let device = test_device(&user, DeviceType::ChromeBrowser);
+        let t0 = t(0);
+
+        // Shorter IdP tokens (5 min access, 4 h JWT refresh) stay shorter.
+        let shorter = build_sso_auth_tokens(
+            &device,
+            &user,
+            SsoTokenInput {
+                access_nbf: t0.timestamp(),
+                access_exp: (t0 + TimeDelta::try_minutes(5).unwrap()).timestamp(),
+                access_token: "at-short".to_owned(),
+                refresh_token: Some((
+                    "rt-jwt-short".to_owned(),
+                    Some(BasicTokenClaims {
+                        iat: Some(t0.timestamp()),
+                        nbf: Some(t0.timestamp()),
+                        exp: (t0 + TimeDelta::try_hours(4).unwrap()).timestamp(),
+                    }),
+                )),
+                client_id: Some("web".to_owned()),
+                now: t0,
+                multi_tenant: true,
+                export_only: false,
+                hosted_policy: Some(HostedSessionPolicy::new(t0)),
+            },
+        )
+        .unwrap();
+        assert_eq!(shorter.access_claims.exp, (t0 + TimeDelta::try_minutes(5).unwrap()).timestamp());
+        assert_eq!(shorter.refresh_claims.exp, (t0 + TimeDelta::try_hours(4).unwrap()).timestamp());
+        assert_eq!(shorter.refresh_claims.abs_exp, Some((t0 + TimeDelta::try_hours(4).unwrap()).timestamp()));
+
+        // Longer 7-day JWT refresh token is still clamped to 8 h idle / 24 h abs.
+        let longer = build_sso_auth_tokens(
+            &device,
+            &user,
+            SsoTokenInput {
+                access_nbf: t0.timestamp(),
+                access_exp: (t0 + TimeDelta::try_hours(2).unwrap()).timestamp(),
+                access_token: "at-long".to_owned(),
+                refresh_token: Some((
+                    "rt-jwt-long".to_owned(),
+                    Some(BasicTokenClaims {
+                        iat: Some(t0.timestamp()),
+                        nbf: Some(t0.timestamp()),
+                        exp: (t0 + TimeDelta::try_days(7).unwrap()).timestamp(),
+                    }),
+                )),
+                client_id: Some("web".to_owned()),
+                now: t0,
+                multi_tenant: true,
+                export_only: false,
+                hosted_policy: Some(HostedSessionPolicy::new(t0)),
+            },
+        )
+        .unwrap();
+        assert_eq!(longer.access_claims.exp, (t0 + *HOSTED_ACCESS_MAX_VALIDITY).timestamp());
+        assert_eq!(longer.refresh_claims.exp, (t0 + *HOSTED_REFRESH_IDLE).timestamp());
+        assert_eq!(longer.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
+    }
+
+    #[test]
+    fn hosted_export_only_drops_refresh_and_refuses_refresh_grant() {
+        let user = test_user(Some("org-1"));
+        let device = test_device(&user, DeviceType::FirefoxBrowser);
+        let t0 = t(0);
+
+        let export = build_sso_auth_tokens(
+            &device,
+            &user,
+            SsoTokenInput {
+                access_nbf: t0.timestamp(),
+                access_exp: (t0 + TimeDelta::try_hours(2).unwrap()).timestamp(),
+                access_token: "at-export".to_owned(),
+                // Even if an IdP sent a refresh token on an export-only login, Vault drops it.
+                refresh_token: Some(("rt-should-drop".to_owned(), None)),
+                client_id: Some("web".to_owned()),
+                now: t0,
+                multi_tenant: true,
+                export_only: true,
+                hosted_policy: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(export.access_claims.export_only, Some(true));
+        assert_eq!(export.refresh_claims.export_only, Some(true));
+        // Capped to <= 15 min (strictly <= 1 h export-only ceiling).
+        assert_eq!(export.access_claims.exp, (t0 + *HOSTED_ACCESS_MAX_VALIDITY).timestamp());
+        assert!(matches!(export.refresh_claims.token, Some(TokenWrapper::Access(_))));
+        assert!(validate_hosted_refresh_claims(&export.refresh_claims, t0.timestamp()).is_err());
+    }
+
+    #[test]
+    fn hosted_refresh_validation_fails_closed_without_abs_exp_or_non_sso() {
+        let user = test_user(Some("org-1"));
+        let device = test_device(&user, DeviceType::ChromeBrowser);
+        let t0 = t(0);
+        let mut claims = build_sso_auth_tokens(
+            &device,
+            &user,
+            SsoTokenInput {
+                access_nbf: t0.timestamp(),
+                access_exp: (t0 + TimeDelta::try_minutes(15).unwrap()).timestamp(),
+                access_token: "at-1".to_owned(),
+                refresh_token: Some(("rt-1".to_owned(), None)),
+                client_id: Some("web".to_owned()),
+                now: t0,
+                multi_tenant: true,
+                export_only: false,
+                hosted_policy: Some(HostedSessionPolicy::new(t0)),
+            },
+        )
+        .unwrap()
+        .refresh_claims;
+
+        claims.abs_exp = None;
+        assert!(validate_hosted_refresh_claims(&claims, t0.timestamp()).is_err());
+
+        claims.abs_exp = Some((t0 + TimeDelta::try_hours(24).unwrap()).timestamp());
+        claims.sub = AuthMethod::Password;
+        assert!(validate_hosted_refresh_claims(&claims, t0.timestamp()).is_err());
+    }
+
+    #[test]
+    fn hosted_access_only_refresh_does_not_slide_and_stops_within_bw_window() {
+        let t0 = t(0);
+        let exp = (t0 + TimeDelta::try_minutes(15).unwrap()).timestamp();
+        // At t = 9 m (6 m remaining > 5 m BW_EXPIRATION): accepted, unchanged exp.
+        assert_eq!(refresh_hosted_access_only_window(exp, exp, t(9 * 60)).unwrap(), exp);
+        // At t = 10 m + 1 s (< 5 m remaining): refused.
+        assert!(refresh_hosted_access_only_window(exp, exp, t(10 * 60 + 1)).is_err());
+    }
+
+    #[test]
+    fn single_tenant_sso_keeps_upstream_30d_and_unclamped_access() {
+        let user = test_user(None);
+        let device = test_device(&user, DeviceType::FirefoxBrowser);
+        let t0 = t(0);
+
+        let tokens = build_sso_auth_tokens(
+            &device,
+            &user,
+            SsoTokenInput {
+                access_nbf: t0.timestamp(),
+                access_exp: (t0 + TimeDelta::try_hours(2).unwrap()).timestamp(),
+                access_token: "at-single".to_owned(),
+                refresh_token: Some(("rt-single-opaque".to_owned(), None)),
+                client_id: Some("web".to_owned()),
+                now: t0,
+                multi_tenant: false,
+                export_only: false,
+                hosted_policy: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(tokens.access_claims.exp, (t0 + TimeDelta::try_hours(2).unwrap()).timestamp());
+        assert_eq!(tokens.refresh_claims.exp, (t0 + *DEFAULT_REFRESH_VALIDITY).timestamp());
+        assert_eq!(tokens.refresh_claims.abs_exp, None);
     }
 }
