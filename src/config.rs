@@ -1222,6 +1222,9 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
                 if !cfg.sso_enabled || !cfg.sso_only {
                     err!("`SSO_ENABLED=true` and `SSO_ONLY=true` are required when `TENANCY_MODE=multi`");
                 }
+                if cfg.sso_auth_only_not_session {
+                    err!("`SSO_AUTH_ONLY_NOT_SESSION=false` is required when `TENANCY_MODE=multi`");
+                }
                 #[cfg(feature = "hosted")]
                 if !HOSTED_ISSUERS.contains(&cfg.sso_authority.as_str()) {
                     err!(format!(
@@ -1723,7 +1726,8 @@ impl Config {
         let builder = env.merge(&usr, true, &mut overrides);
 
         // Fill any missing with defaults
-        let config = builder.build();
+        let mut config = builder.build();
+        enforce_multi_tenant_defaults(&mut config);
         if !SKIP_CONFIG_VALIDATION.load(Ordering::Relaxed) {
             validate_config(&config, false)?;
         }
@@ -1758,10 +1762,11 @@ impl Config {
 
         // Prepare the combined config
         let mut overrides = Vec::new();
-        let config = {
+        let mut config = {
             let env = &self.inner.read().unwrap()._env;
             env.merge(&builder, false, &mut overrides).build()
         };
+        enforce_multi_tenant_defaults(&mut config);
         validate_config(&config, true)?;
 
         // Save both the user and the combined config
@@ -1902,6 +1907,11 @@ impl Config {
     /// Effective emergency-access policy: hosted mode also needs `TENANCY_ALLOW_EMERGENCY_ACCESS`.
     pub fn is_emergency_access_allowed(&self) -> bool {
         self.emergency_access_allowed() && (!self.is_multi_tenant() || self.tenancy_allow_emergency_access())
+    }
+
+    /// Effective 2FA remember-me policy: unconditionally disabled in hosted multi-tenant mode.
+    pub fn is_2fa_remember_disabled(&self) -> bool {
+        self.is_multi_tenant() || self.disable_2fa_remember()
     }
 
     /// Tests whether the admin token is set to a non-empty value.
@@ -2145,6 +2155,12 @@ handlebars::handlebars_helper!(vwver: | vw_version: String |
     semver::VersionReq::parse(&vw_version).expect("Invalid Vaultwarden version compare string").matches(&VW_VERSION)
 );
 
+fn enforce_multi_tenant_defaults(cfg: &mut ConfigItems) {
+    if cfg.tenancy_mode.eq_ignore_ascii_case("multi") {
+        cfg.disable_2fa_remember = true;
+    }
+}
+
 /// Whether `connect_src` names the `endpoint=` of an `s3://` folder, or anything when it has none
 /// (the provider's default endpoint depends on the bucket and region).
 #[cfg(any(feature = "hosted", feature = "kye2e"))]
@@ -2263,6 +2279,25 @@ mod tests {
     fn single_tenant_accepts_default_config() {
         let cfg = valid_single_tenant_config();
         assert!(validate_config(&cfg, false).is_ok());
+    }
+
+    #[test]
+    fn single_tenant_keeps_2fa_remember_and_sso_auth_only_unchanged() {
+        let mut cfg = valid_single_tenant_config();
+        cfg.sso_auth_only_not_session = true;
+        cfg.disable_2fa_remember = false;
+        enforce_multi_tenant_defaults(&mut cfg);
+        assert!(!cfg.disable_2fa_remember);
+        assert!(validate_config(&cfg, false).is_ok());
+    }
+
+    #[test]
+    fn multi_tenant_forces_disable_2fa_remember_true() {
+        let mut cfg = ConfigBuilder::default().build();
+        cfg.tenancy_mode = "multi".to_owned();
+        cfg.disable_2fa_remember = false;
+        enforce_multi_tenant_defaults(&mut cfg);
+        assert!(cfg.disable_2fa_remember);
     }
 
     #[cfg(not(any(feature = "hosted", feature = "kye2e")))]
@@ -2410,9 +2445,10 @@ mod tests {
     #[cfg(all(postgresql, any(feature = "hosted", feature = "kye2e")))]
     #[test]
     fn multi_tenant_keeps_every_startup_check() {
-        let cases: [(&str, fn(&mut ConfigItems)); 25] = [
+        let cases: [(&str, fn(&mut ConfigItems)); 26] = [
             ("KY_CELLS", |c| c.ky_cells = String::new()),
             ("SSO_ONLY=true", |c| c.sso_only = false),
+            ("SSO_AUTH_ONLY_NOT_SESSION=false", |c| c.sso_auth_only_not_session = true),
             ("https://", |c| c.sso_authority = "http://kyidentity.test".to_owned()),
             ("SIGNUPS_ALLOWED=false", |c| c.signups_allowed = true),
             ("PostgreSQL", |c| c.database_url = "mysql://kyvault:pw@127.0.0.1/kyvault".to_owned()),

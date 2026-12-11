@@ -867,17 +867,26 @@ func TestLivePostgres(t *testing.T) {
 		rr := vaultUser{"ae100000-0000-4000-8000-0000000000e1", orgA, "sub-race-refresh"}
 		e.seedUser(t, rr)
 		oldRefresh := e.refreshToken(rr, "rt-"+rr.uuid)
-		if r, err := refresh(r1, oldRefresh); err != nil || r.code != 200 {
-			t.Fatalf("refresh before logout: %v %d %s", err, r.code, r.body)
+		r0, err := refresh(r1, oldRefresh)
+		if err != nil || r0.code != 200 {
+			t.Fatalf("refresh before logout: %v %d %s", err, r0.code, r0.body)
 		}
-		r := e.commitWhenBlocked(t, e.fence(t, rr, false), func() (resp, error) { return refresh(r1, oldRefresh) })
+		var rotated struct {
+			RefreshToken string `json:"refresh_token"`
+		}
+		r0.json(t, &rotated)
+		liveRefresh := rotated.RefreshToken
+		if liveRefresh == "" {
+			t.Fatalf("refresh before logout returned no refresh_token: %s", r0.body)
+		}
+		r := e.commitWhenBlocked(t, e.fence(t, rr, false), func() (resp, error) { return refresh(r1, liveRefresh) })
 		if r.code == 200 {
 			t.Errorf("refresh overlapping logout issued tokens: %s", r.body)
 		}
 		if _, rt := e.stamp(t, rr); rt != "rt-fenced-"+rr.uuid {
 			t.Fatalf("refresh undid the logout's token rotation: refresh token %q", rt)
 		}
-		if r, err := refresh(r2, oldRefresh); err != nil || r.code == 200 {
+		if r, err := refresh(r2, liveRefresh); err != nil || r.code == 200 {
 			t.Fatalf("revoked refresh token still works: %v %d", err, r.code)
 		}
 	})

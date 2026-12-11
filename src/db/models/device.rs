@@ -305,8 +305,11 @@ impl Device {
             }
             Ok(claims) => claims,
         };
-        if multi_tenant && claims.export_only.unwrap_or(false) {
-            err_code!("Export-only sessions cannot refresh ordinary vault tokens", 403);
+        if multi_tenant {
+            if claims.export_only.unwrap_or(false) {
+                err_code!("Export-only sessions cannot refresh ordinary vault tokens", 403);
+            }
+            crate::sso::validate_hosted_refresh_claims(&claims, now_ts)?;
         }
         let (device, user) = Self::load_and_touch_for_refresh_tx(
             conn,

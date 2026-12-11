@@ -50,6 +50,12 @@ pub static BW_EXPIRATION: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_
 pub static DEFAULT_REFRESH_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_days(30).unwrap());
 pub static MOBILE_REFRESH_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_days(90).unwrap());
 pub static DEFAULT_ACCESS_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_hours(2).unwrap());
+
+/// Hosted multi-tenant session ceilings (single-tenant keeps upstream defaults above).
+/// Applied to all unattested hosted SSO clients (web, extension, CLI, desktop, mobile).
+pub static HOSTED_ACCESS_MAX_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_minutes(15).unwrap());
+pub static HOSTED_REFRESH_IDLE: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_hours(8).unwrap());
+pub static HOSTED_REFRESH_ABSOLUTE: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_hours(24).unwrap());
 static JWT_HEADER: LazyLock<Header> = LazyLock::new(|| Header::new(JWT_ALGORITHM));
 
 pub static JWT_LOGIN_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|login", CONFIG.domain_origin()));
@@ -213,6 +219,9 @@ pub fn decode_register_verify(token: &str) -> Result<RegisterVerifyClaims, Error
 }
 
 pub fn decode_2fa_remember(token: &str) -> Result<TwoFactorRememberClaims, Error> {
+    if CONFIG.is_2fa_remember_disabled() {
+        err!("2FA remember tokens are disabled")
+    }
     decode_jwt(token, JWT_2FA_REMEMBER_ISSUER.to_string())
 }
 
@@ -1480,6 +1489,8 @@ pub struct RefreshJwtClaims {
     pub tid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abs_exp: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1526,6 +1537,7 @@ impl AuthTokens {
             token: None,
             tid: user.tenant_id.clone(),
             export_only: None,
+            abs_exp: None,
         };
 
         Self {
@@ -1544,14 +1556,16 @@ pub async fn refresh_tokens(
     let (refresh_claims, device, user) = Device::refresh(refresh_token, ip.ip, conn).await?;
 
     let auth_tokens = match refresh_claims.sub {
-        AuthMethod::Sso if CONFIG.sso_enabled() && CONFIG.sso_auth_only_not_session() => {
+        AuthMethod::Sso if CONFIG.sso_enabled() && !CONFIG.is_multi_tenant() && CONFIG.sso_auth_only_not_session() => {
             AuthTokens::new(&device, &user, refresh_claims.sub, client_id)
         }
         AuthMethod::Sso if CONFIG.sso_enabled() => {
             sso::exchange_refresh_token(&device, &user, client_id, refresh_claims).await?
         }
         AuthMethod::Sso => err!("SSO is now disabled, Login again using email and master password"),
-        AuthMethod::Password if CONFIG.sso_enabled() && CONFIG.sso_only() => err!("SSO is now required, Login again"),
+        AuthMethod::Password if CONFIG.is_multi_tenant() || (CONFIG.sso_enabled() && CONFIG.sso_only()) => {
+            err!("SSO is now required, Login again")
+        }
         AuthMethod::Password => AuthTokens::new(&device, &user, refresh_claims.sub, client_id),
         _ => err!("Invalid auth method, cannot refresh token"),
     };
@@ -1605,5 +1619,34 @@ mod tests {
         assert_eq!(client_ip(&["203.0.113.5, not-an-ip"]), None);
         // Stops at the malformed entry and keeps the closest proxy
         assert_eq!(client_ip(&["not-an-ip, 10.0.0.2"]), ip("10.0.0.2"));
+    }
+
+    #[test]
+    fn refresh_claims_omit_hosted_fields_in_single_tenant_json() {
+        let claims = RefreshJwtClaims {
+            nbf: 100,
+            exp: 200,
+            iss: "https://vault.test|login".to_owned(),
+            sub: AuthMethod::Sso,
+            device_token: "dev-tok".to_owned(),
+            token: Some(TokenWrapper::Refresh("rt".to_owned())),
+            tid: None,
+            export_only: None,
+            abs_exp: None,
+        };
+        let v = serde_json::to_value(&claims).unwrap();
+        assert!(v.get("abs_exp").is_none());
+        assert!(v.get("native_session").is_none());
+
+        let hosted = RefreshJwtClaims {
+            abs_exp: Some(300),
+            tid: Some("org-1".to_owned()),
+            ..claims
+        };
+        let hv = serde_json::to_value(&hosted).unwrap();
+        assert_eq!(hv["abs_exp"], 300);
+        assert!(hv.get("native_session").is_none());
+        let roundtrip: RefreshJwtClaims = serde_json::from_value(hv).unwrap();
+        assert_eq!(roundtrip.abs_exp, Some(300));
     }
 }

@@ -224,12 +224,18 @@ func (e *env) accessToken(t *testing.T, u vaultUser) string {
 	})
 }
 
-// refreshToken mints an SSO refresh JWT for the user's device refresh token.
+// refreshToken mints a hosted SSO refresh JWT for the user's device refresh token
+// backed by a live KyIdentity refresh token in the fake IdP.
 func (e *env) refreshToken(u vaultUser, deviceToken string) string {
+	idpRT := randHex(24)
+	e.kyid.mu.Lock()
+	e.kyid.refreshes[idpRT] = kyClaims(u.subject, u.uuid+"@e2e.test", u.tenant)
+	e.kyid.mu.Unlock()
 	now := time.Now().Unix()
 	return signRS256(e.vaultKey, map[string]any{"alg": "RS256", "typ": "JWT"}, map[string]any{
-		"nbf": now - 5, "exp": now + 3600, "iss": domain + "|login", "sub": "sso",
-		"device_token": deviceToken, "tid": u.tenant,
+		"nbf": now - 5, "exp": now + 28800, "abs_exp": now + 86400,
+		"iss": domain + "|login", "sub": "sso",
+		"device_token": deviceToken, "token": map[string]any{"Refresh": idpRT}, "tid": u.tenant,
 	})
 }
 
@@ -332,9 +338,10 @@ type kyid struct {
 	srv       *http.Server
 
 	// OIDC sign-in (sso_test.go)
-	signIns []map[string]any          // claims for the next /authorize calls, in order
-	codes   map[string]oidcGrant      // authorization code -> grant
-	access  map[string]map[string]any // access token -> userinfo claims
+	signIns   []map[string]any          // claims for the next /authorize calls, in order
+	codes     map[string]oidcGrant      // authorization code -> grant
+	access    map[string]map[string]any // access token -> userinfo claims
+	refreshes map[string]map[string]any // refresh token -> userinfo claims
 	// browserBase, when set, is the authorize endpoint's origin in discovery: a browser that
 	// cannot resolve kyidHost (the iOS Simulator) reaches KyIdentity there.
 	browserBase string
@@ -761,7 +768,7 @@ func replicaEnv(port string) []string {
 		"TENANCY_PG_NOTIFY_ENABLED=true",
 		"SSO_ENABLED=true", "SSO_ONLY=true", "SSO_AUTHORITY=" + issuer,
 		"SSO_CLIENT_ID=" + clientID, "SSO_CLIENT_SECRET=" + clientSecret,
-		"SSO_AUTH_ONLY_NOT_SESSION=true", "SSL_CERT_FILE=/data/ca.pem",
+		"SSL_CERT_FILE=/data/ca.pem",
 		"SIGNUPS_ALLOWED=false", "EMAIL_CHANGE_ALLOWED=false",
 		"DOMAIN=" + domain,
 		"AWS_EC2_METADATA_DISABLED=true",
@@ -870,7 +877,7 @@ func setup(t *testing.T) *env {
 
 	// KyIdentity fake on TLS.
 	e.kyid = &kyid{orgs: map[string]*orgState{}, lastSeq: map[string]int64{}, stale: map[string]int64{},
-		codes: map[string]oidcGrant{}, access: map[string]map[string]any{}}
+		codes: map[string]oidcGrant{}, access: map[string]map[string]any{}, refreshes: map[string]map[string]any{}}
 	if e.kyid.logoutKey, err = rsa.GenerateKey(rand.Reader, 2048); err != nil {
 		t.Fatal(err)
 	}
