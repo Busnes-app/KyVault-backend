@@ -6,6 +6,7 @@ use webauthn_rs_proto::{AttestationFormat, RegisteredExtensions};
 
 use crate::{
     api::{EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
+    crypto,
     db::{DbConn, schema::twofactor},
     error::MapResult,
 };
@@ -79,19 +80,41 @@ impl TwoFactor {
 
 /// Database methods
 impl TwoFactor {
+    /// `data` is sealed at rest, bound to this row; the loaders below open it.
+    fn sealed(&self) -> Self {
+        Self {
+            uuid: self.uuid.clone(),
+            user_uuid: self.user_uuid.clone(),
+            atype: self.atype,
+            enabled: self.enabled,
+            data: crypto::seal("twofactor", "data", &self.uuid.0, &self.data),
+            last_used: self.last_used,
+        }
+    }
+
+    fn opened(mut self) -> Self {
+        self.data = crypto::open("twofactor", "data", &self.uuid.0, &self.data).unwrap_or_else(|| {
+            error!("Two-factor row {} could not be opened", self.uuid.0);
+            String::new()
+        });
+        self
+    }
+
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
+        let sealed = self.sealed();
+        let this = &sealed;
         db_run! { conn:
             sqlite, mysql {
                 match diesel::replace_into(twofactor::table)
-                    .values(self)
+                    .values(this)
                     .execute(conn)
                 {
                     Ok(_) => Ok(()),
                     // Record already exists and causes a Foreign Key Violation because replace_into() wants to delete the record first.
                     Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _)) => {
                         diesel::update(twofactor::table)
-                            .filter(twofactor::uuid.eq(&self.uuid))
-                            .set(self)
+                            .filter(twofactor::uuid.eq(&this.uuid))
+                            .set(this)
                             .execute(conn)
                             .map_res("Error saving twofactor")
                     }
@@ -102,15 +125,15 @@ impl TwoFactor {
                 // We need to make sure we're not going to violate the unique constraint on user_uuid and atype.
                 // This happens automatically on other DBMS backends due to replace_into(). PostgreSQL does
                 // not support multiple constraints on ON CONFLICT clauses.
-                let _: () = diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(&self.user_uuid)).filter(twofactor::atype.eq(&self.atype)))
+                let _: () = diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(&this.user_uuid)).filter(twofactor::atype.eq(&this.atype)))
                     .execute(conn)
                     .map_res("Error deleting twofactor for insert")?;
 
                 diesel::insert_into(twofactor::table)
-                    .values(self)
+                    .values(this)
                     .on_conflict(twofactor::uuid)
                     .do_update()
-                    .set(self)
+                    .set(this)
                     .execute(conn)
                     .map_res("Error saving twofactor")
             }
@@ -135,6 +158,9 @@ impl TwoFactor {
                 .expect("Error loading twofactor")
         })
         .await
+        .into_iter()
+        .map(Self::opened)
+        .collect()
     }
 
     pub async fn find_by_user_and_type(user_uuid: &UserId, atype: TwoFactorType, conn: &DbConn) -> Option<Self> {
@@ -146,6 +172,7 @@ impl TwoFactor {
                 .ok()
         })
         .await
+        .map(Self::opened)
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
@@ -169,7 +196,9 @@ impl TwoFactor {
                     .load::<Self>(conn)
                     .expect("Error loading twofactor")
             })
-            .await;
+            .await
+            .into_iter()
+            .map(Self::opened);
 
         for mut u2f in u2f_factors {
             let mut regs: Vec<U2FRegistration> = serde_json::from_str(&u2f.data)?;
@@ -243,7 +272,9 @@ impl TwoFactor {
                     .load::<Self>(conn)
                     .expect("Error loading twofactor")
             })
-            .await;
+            .await
+            .into_iter()
+            .map(Self::opened);
 
         for webauthn_factor in webauthn_factors {
             // assume that a failure to parse into the old struct, means that it was already converted
@@ -282,5 +313,24 @@ impl From<WebauthnRegistrationV3> for WebauthnRegistration {
             migrated: value.migrated,
             credential: Credential::from(value.credential).into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_is_sealed_for_its_row_and_opens_back() {
+        let tf = TwoFactor::new(UserId::from("u1".to_owned()), TwoFactorType::Authenticator, "BASE32SECRET".into());
+        let sealed = tf.sealed();
+        assert!(crypto::is_sealed(&sealed.data) && !sealed.data.contains("BASE32SECRET"));
+        assert_eq!(sealed.sealed().opened().data, "BASE32SECRET");
+        // Moved to another row it does not open, and yields no data rather than someone else's
+        let moved = TwoFactor {
+            uuid: TwoFactorId("other".into()),
+            ..sealed
+        };
+        assert_eq!(moved.opened().data, "");
     }
 }

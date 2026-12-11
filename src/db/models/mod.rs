@@ -41,6 +41,7 @@ mod event;
 mod favorite;
 mod folder;
 mod group;
+mod legacy_secrets;
 mod org_policy;
 mod organization;
 mod send;
@@ -66,6 +67,7 @@ pub use self::event::{Event, EventType};
 pub use self::favorite::Favorite;
 pub use self::folder::{Folder, FolderCipher, FolderId};
 pub use self::group::{CollectionGroup, Group, GroupId, GroupUser};
+pub use self::legacy_secrets::upgrade as upgrade_legacy_secrets;
 pub use self::org_policy::{FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType};
 pub use self::organization::{
     Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, Organization, OrganizationApiKey,

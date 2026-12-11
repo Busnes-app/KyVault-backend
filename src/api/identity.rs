@@ -435,9 +435,10 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
     *user_id = Some(user.uuid.clone());
 
     // We passed 2FA get auth tokens
+    let loaded_token = device.rotate_refresh_token();
     let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, &loaded_token, conn, ip).await
 }
 
 async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbConn, ip: &ClientIp) -> JsonResult {
@@ -578,9 +579,10 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
         )
     }
 
+    let loaded_token = device.rotate_refresh_token();
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Password, data.client_id);
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, &loaded_token, conn, ip).await
 }
 
 async fn authenticated_response(
@@ -588,6 +590,7 @@ async fn authenticated_response(
     device: &mut Device,
     auth_tokens: auth::AuthTokens,
     twofactor_token: Option<String>,
+    loaded_token: &str,
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
@@ -613,7 +616,7 @@ async fn authenticated_response(
     }
 
     // Touch `device.updated_at` (and any new `twofactor_remember`) only if the session was not revoked mid-login
-    device.touch_authenticated(twofactor_token.is_some(), conn).await?;
+    device.touch_authenticated(twofactor_token.is_some(), loaded_token, conn).await?;
 
     let master_password_policy = identity_master_password_policy(user, conn).await;
 
@@ -781,7 +784,8 @@ async fn user_api_key_login(
     let access_claims = auth::LoginJwtClaims::default(&device, &user, &AuthMethod::UserApiKey, data.client_id);
 
     // Touch `device.updated_at` only if the device session was not revoked mid-login
-    device.touch_authenticated(false, conn).await?;
+    let loaded_token = device.refresh_token.clone();
+    device.touch_authenticated(false, &loaded_token, conn).await?;
 
     info!("User {} logged in successfully via API key. IP: {}", user.email, ip.ip);
 

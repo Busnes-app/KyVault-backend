@@ -3276,20 +3276,20 @@ async fn api_key(
 
     let org_api_key = if let Some(mut org_api_key) = OrganizationApiKey::find_by_org_uuid(org_id, &conn).await {
         if rotate {
-            org_api_key.api_key = crate::crypto::generate_api_key();
+            org_api_key.set_api_key(&crate::crypto::generate_api_key());
             org_api_key.revision_date = chrono::Utc::now().naive_utc();
             org_api_key.save(&conn).await.expect("Error rotating organization API Key");
         }
         org_api_key
     } else {
         let api_key = crate::crypto::generate_api_key();
-        let new_org_api_key = OrganizationApiKey::new(org_id.clone(), api_key);
+        let new_org_api_key = OrganizationApiKey::new(org_id.clone(), &api_key);
         new_org_api_key.save(&conn).await.expect("Error creating organization API Key");
         new_org_api_key
     };
 
     Ok(Json(json!({
-      "apiKey": org_api_key.api_key,
+      "apiKey": org_api_key.api_key(),
       "revisionDate": crate::util::format_date(&org_api_key.revision_date),
       "object": "apiKey",
     })))

@@ -117,6 +117,9 @@ pub async fn initialize_keys() -> Result<(), Error> {
     if PRELOGIN_KDF_KEY.set(hmac::Key::new(hmac::HMAC_SHA256, prelogin_kdf_key.as_ref())).is_err() {
         err!("PRELOGIN_KDF_KEY must only be initialized once")
     }
+    if !crate::crypto::init_seal_key(&priv_key_buffer) {
+        err!("Seal key must only be initialized once")
+    }
     let notify_key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &priv_key_buffer), b"pg-notify");
     crate::tenancy::pubsub::set_notify_key(hmac::Key::new(hmac::HMAC_SHA256, notify_key.as_ref()));
     Ok(())

@@ -230,7 +230,7 @@ fn rotate_devices(conn: &mut DbConnInner, keys: Vec<(String, String)>) -> QueryR
     for (device, user) in keys {
         diesel::update(devices::table.filter(devices::uuid.eq(device)).filter(devices::user_uuid.eq(user)))
             .set((
-                devices::refresh_token.eq(Device::generate_refresh_token()),
+                devices::refresh_token.eq(crate::crypto::hash_token(&Device::generate_refresh_token())),
                 devices::twofactor_remember.eq(None::<String>),
             ))
             .execute(conn)?;
