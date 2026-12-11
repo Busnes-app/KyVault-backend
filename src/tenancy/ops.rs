@@ -3461,6 +3461,11 @@ mod tests {
         assert!(restore(c, "gone").is_err());
         let kept: String = ciphers::table.find("c1").select(ciphers::data).first(c).unwrap();
         assert_eq!(kept, "0123456789");
+        // An attachment landed since the route looked, under a different item key: refused.
+        exec(c, "UPDATE ciphers SET key = 'current-key' WHERE uuid = 'c1'");
+        attachment(c, "att", "c1", "t1");
+        assert!(restore(c, "r1").is_err());
+        exec(c, "DELETE FROM attachments");
         restore(c, "r1").unwrap();
         let now: String = ciphers::table.find("c1").select(ciphers::data).first(c).unwrap();
         assert_eq!(now, "restored");

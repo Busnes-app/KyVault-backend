@@ -937,16 +937,34 @@ impl Tenant {
             if let Some(id) = extras.restore_of {
                 // A key rotation or share deletes revisions under this lock, so one it removed
                 // cannot be written back.
-                let live: bool = diesel::select(diesel::dsl::exists(
-                    cipher_revisions::table
-                        .filter(cipher_revisions::id.eq(id))
-                        .filter(cipher_revisions::tenant_id.eq(tid))
-                        .filter(cipher_revisions::cipher_uuid.eq_any(ciphers.iter().map(|c| &c.uuid))),
-                ))
-                .get_result(conn)
-                .map_res("Error checking cipher revision")?;
-                if !live {
+                let rev: Option<Option<String>> = cipher_revisions::table
+                    .filter(cipher_revisions::id.eq(id))
+                    .filter(cipher_revisions::tenant_id.eq(tid))
+                    .filter(cipher_revisions::cipher_uuid.eq_any(ciphers.iter().map(|c| &c.uuid)))
+                    .select(cipher_revisions::key)
+                    .first(conn)
+                    .optional()
+                    .map_res("Error checking cipher revision")?;
+                let Some(rev_key) = rev else {
                     err_code!("The revision was removed; reload the item's history", 409);
+                };
+                // Attachment keys are wrapped with the item key they were saved under, so another
+                // key is only restorable on an item without attachments, checked here, not earlier.
+                for cipher in ciphers {
+                    let current: Option<Option<String>> = ciphers::table
+                        .find(&cipher.uuid)
+                        .select(ciphers::key)
+                        .first(conn)
+                        .optional()
+                        .map_res("Error loading existing cipher")?;
+                    let attached: bool = diesel::select(diesel::dsl::exists(
+                        attachments::table.filter(attachments::cipher_uuid.eq(&cipher.uuid)),
+                    ))
+                    .get_result(conn)
+                    .map_res("Error checking attachments")?;
+                    if attached && current.is_some_and(|key| key != rev_key) {
+                        err_code!("This revision used another item key and the item has attachments", 409);
+                    }
                 }
             }
 
