@@ -495,9 +495,9 @@ mod db_suite {
         let u1_tf_u2f = test_uuid(910);
         let u2_tf_u2f = test_uuid(920);
         let u3_tf_u2f = test_uuid(930);
-        let u3_tf_wa = test_uuid(931);
+        let u3_tf_wa = test_uuid(935);
         let u4_tf_u2f = test_uuid(940);
-        let u4_tf_wa = test_uuid(941);
+        let u4_tf_wa = test_uuid(945);
         let u5_tf_u2f = test_uuid(950);
 
         let u1_bad_u2f = tamper_sealed(&crypto::seal("twofactor", "data", &u1_tf_u2f, &valid_u2f_json("Bad U2F")));
@@ -605,6 +605,34 @@ mod db_suite {
             .await
             .expect("valid authenticator must remain usable");
         assert!(u1_totp.enabled && u1_totp.data == "JBSWY3DPEHPK3PXP");
+        let ip = crate::auth::ClientIp {
+            ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        };
+        let now = chrono::Utc::now().timestamp().cast_unsigned();
+        let empty_code = totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, b"", now);
+        assert!(
+            crate::api::core::two_factor::authenticator::validate_totp_code_str(
+                &UserId::from(u1.clone()),
+                &empty_code,
+                "",
+                &ip,
+                conn,
+            )
+            .await
+            .is_err(),
+            "empty TOTP secret must always be rejected"
+        );
+        let legacy_decoded = data_encoding::BASE32.decode(u1_totp.data.as_bytes()).unwrap();
+        let legacy_code = totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &legacy_decoded, now);
+        crate::api::core::two_factor::authenticator::validate_totp_code_str(
+            &UserId::from(u1.clone()),
+            &legacy_code,
+            &u1_totp.data,
+            &ip,
+            conn,
+        )
+        .await
+        .expect("existing non-20-byte non-empty TOTP secret must keep authenticating");
         let u1_model = User::find_by_uuid(&UserId::from(u1.clone()), conn).await.unwrap();
         assert_eq!(u1_model.api_key(), None);
         assert_eq!(u1_model.recovery_code(), None);
