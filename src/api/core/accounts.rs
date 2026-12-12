@@ -238,7 +238,7 @@ pub struct SetPasswordData {
 }
 
 /// Trims whitespace from password hints, and converts blank password hints to `None`.
-fn clean_password_hint(password_hint: Option<&String>) -> Option<String> {
+pub(super) fn clean_password_hint(password_hint: Option<&String>) -> Option<String> {
     match password_hint {
         None => None,
         Some(h) => match h.trim() {
@@ -248,7 +248,7 @@ fn clean_password_hint(password_hint: Option<&String>) -> Option<String> {
     }
 }
 
-fn enforce_password_hint_setting(password_hint: Option<&String>) -> EmptyResult {
+pub(super) fn enforce_password_hint_setting(password_hint: Option<&String>) -> EmptyResult {
     if password_hint.is_some() && !CONFIG.password_hints_allowed() {
         err!("Password hints have been disabled by the administrator. Remove the hint and try again.");
     }
@@ -449,6 +449,7 @@ async fn post_set_password(data: Json<SetPasswordData>, headers: Headers, conn: 
     let data: SetPasswordData = data.into_inner();
     let mut user = headers.user;
 
+    super::keyring::refuse_stock_first_key(CONFIG.is_multi_tenant(), &user)?;
     if user.private_key.is_some() || !user.password_hash.is_empty() {
         err!("Account already initialized, cannot set password")
     }
@@ -653,8 +654,17 @@ async fn post_keys(data: Json<KeysData>, headers: Headers, conn: DbConn) -> Json
 
     let mut user = headers.user;
 
+    super::keyring::refuse_stock_first_key(CONFIG.is_multi_tenant(), &user)?;
     if user.private_key.is_some() || user.public_key.is_some() {
         err!("User has existing keypair")
+    }
+    if CONFIG.is_multi_tenant() {
+        user.insert_keypair(data.encrypted_private_key, data.public_key, &conn).await?;
+        return Ok(Json(json!({
+            "privateKey": user.private_key,
+            "publicKey": user.public_key,
+            "object":"keys"
+        })));
     }
 
     let expected_stamp = user.security_stamp.clone();
@@ -765,7 +775,7 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     save_result
 }
 
-fn set_kdf_data(user: &mut User, data: &KDFData) -> EmptyResult {
+pub(super) fn set_kdf_data(user: &mut User, data: &KDFData) -> EmptyResult {
     if data.kdf == UserKdfType::Pbkdf2 as i32 && data.kdf_iterations < 100_000 {
         err!("PBKDF2 KDF iterations must be at least 100000.")
     }
@@ -1037,9 +1047,28 @@ fn validate_keydata(
 
 #[post("/accounts/key-management/rotate-user-account-keys", data = "<data>")]
 async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
-    // TODO: See if we can wrap everything within a SQL Transaction. If something fails it should revert everything.
-    let data: KeyData = data.into_inner();
+    let data = data.into_inner();
+    let notify = &nt;
+    let (conn, (user, device)) = if CONFIG.is_multi_tenant() {
+        conn.write_transaction(async move |conn| {
+            conn.run(|c| super::keyring::lock_key_rotation(c, &headers.user)).await?;
+            rotate_user_keys(data, headers, conn, notify).await
+        })
+        .await?
+    } else {
+        let success = rotate_user_keys(data, headers, &conn, notify).await?;
+        (conn, success)
+    };
+    nt.send_logout(&user, Some(&device), &conn).await;
+    Ok(())
+}
 
+async fn rotate_user_keys(
+    data: KeyData,
+    headers: Headers,
+    conn: &DbConn,
+    nt: &Notify<'_>,
+) -> ApiResult<(User, Device)> {
     if !headers.user.check_valid_password(&data.old_master_key_authentication_hash) {
         err!("Invalid password")
     }
@@ -1052,16 +1081,13 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     crate::tenancy::check_folder_write(data.account_data.folders.iter().map(|f| f.name.as_str()), 0, 0)?;
 
     let user_id = &headers.user.uuid;
-
-    // TODO: Ideally we'd do everything after this point in a single transaction.
-
-    let mut existing_ciphers = Cipher::find_owned_by_user(user_id, &conn).await;
-    let mut existing_folders = Folder::find_by_user(user_id, &conn).await;
-    let mut existing_emergency_access = EmergencyAccess::find_all_confirmed_by_grantor_uuid(user_id, &conn).await;
-    let mut existing_memberships = Membership::find_by_user(user_id, &conn).await;
+    let mut existing_ciphers = Cipher::find_owned_by_user(user_id, conn).await;
+    let mut existing_folders = Folder::find_by_user(user_id, conn).await;
+    let mut existing_emergency_access = EmergencyAccess::find_all_confirmed_by_grantor_uuid(user_id, conn).await;
+    let mut existing_memberships = Membership::find_by_user(user_id, conn).await;
     // We only rotate the reset password key if it is set.
     existing_memberships.retain(|m| m.reset_password_key.is_some());
-    let mut existing_sends = Send::find_by_user(user_id, &conn).await;
+    let mut existing_sends = Send::find_by_user(user_id, conn).await;
 
     validate_keydata(
         &data,
@@ -1083,7 +1109,7 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
             };
 
             saved_folder.name = folder_data.name;
-            saved_folder.save(&conn).await?;
+            saved_folder.save(conn).await?;
         }
     }
 
@@ -1096,7 +1122,7 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         };
 
         saved_emergency_access.key_encrypted = Some(emergency_access_data.key_encrypted);
-        saved_emergency_access.save(&conn).await?;
+        saved_emergency_access.save(conn).await?;
     }
 
     // Update reset password data
@@ -1108,7 +1134,7 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         };
 
         membership.reset_password_key = Some(reset_password_data.reset_password_key);
-        membership.save(&conn).await?;
+        membership.save(conn).await?;
     }
 
     // Update send data
@@ -1119,7 +1145,7 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 
         // Like upstream, only the key changes on rotation
         send.akey = send_data.key;
-        send.save(&conn).await?;
+        send.save(conn).await?;
     }
 
     // Update cipher data
@@ -1134,7 +1160,7 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
             // Prevent triggering cipher updates via WebSockets by settings UpdateType::None
             // The user sessions are invalidated because all the ciphers were re-encrypted and thus triggering an update could cause issues.
             // We force the users to logout after the user has been saved to try and prevent these issues.
-            update_cipher_rotated(saved_cipher, cipher_data, &headers, &conn, &nt).await?;
+            update_cipher_rotated(saved_cipher, cipher_data, &headers, conn, nt).await?;
         }
     }
 
@@ -1148,32 +1174,23 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         Some(data.account_unlock_data.master_password_unlock_data.master_key_encrypted_user_key),
         true,
         None,
-        &conn,
+        conn,
     )
     .await?;
 
-    let save_result = user
-        .update_active(
-            &expected_stamp,
-            UserPatch {
-                private_key: Some(user.private_key.clone()),
-                password_hash: Some(user.password_hash.clone()),
-                akey: Some(user.akey.clone()),
-                security_stamp: Some(user.security_stamp.clone()),
-                ..Default::default()
-            },
-            &conn,
-        )
-        .await;
-
-    // Prevent logging out the client where the user requested this endpoint from.
-    // If you do logout the user it will causes issues at the client side.
-    // Adding the device uuid will prevent this.
-    if save_result.is_ok() {
-        nt.send_logout(&user, Some(&headers.device), &conn).await;
-    }
-
-    save_result
+    user.update_active(
+        &expected_stamp,
+        UserPatch {
+            private_key: Some(user.private_key.clone()),
+            password_hash: Some(user.password_hash.clone()),
+            akey: Some(user.akey.clone()),
+            security_stamp: Some(user.security_stamp.clone()),
+            ..Default::default()
+        },
+        conn,
+    )
+    .await?;
+    Ok((user, headers.device))
 }
 
 #[derive(Deserialize)]
@@ -1185,6 +1202,7 @@ struct KeyIdData {
 #[post("/accounts/key-management/user-key-id", data = "<data>")]
 async fn post_user_key(data: Json<KeyIdData>, headers: Headers, conn: DbConn) -> EmptyResult {
     let mut user = headers.user;
+    super::keyring::refuse_stock_first_key(CONFIG.is_multi_tenant(), &user)?;
     if user.key_id.is_some() {
         err_code!("Unexpected data", Status::UnprocessableEntity.code);
     }

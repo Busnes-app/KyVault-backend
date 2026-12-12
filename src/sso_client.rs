@@ -38,6 +38,16 @@ pub struct KyAdditionalClaims {
     pub role: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub roles: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub keyring_handoff: Option<KeyringHandoffClaim>,
+}
+
+/// KyIdentity's `keyring_handoff` ID-token claim: whether it delivered the keyring key with this code.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct KeyringHandoffClaim {
+    pub org_id: Option<String>,
+    #[serde(default)]
+    pub delivered: bool,
 }
 
 fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {

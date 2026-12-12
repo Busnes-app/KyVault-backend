@@ -39,6 +39,11 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
   `OPERATOR_LINE`. Mail and the 404 page use `{{product_name}}` and `{{operator_line}}`; it also sets
   the `SMTP_FROM_NAME` and `INVITATION_ORG_NAME` defaults. Explicit env values still win.
 
+- Hosted keyring unlock (MULTI_TENANCY.md): the first account key is written only by
+  `keyring::initialize_hosted_account`; stock first-key routes call `refuse_stock_first_key`.
+  `Headers`, `ExportHeaders` and `BindingHeaders` share `Headers::scoped`. Delete devices only
+  with `delete_devices_with_tombstones`; a source test refuses other `devices` deletes.
+
 # Work Guidance
 
 # Verification
@@ -50,6 +55,9 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
   caches when the host lacks them. Create the ignored `data/` directory before
   full unit tests: the read-only checkout mount cannot create it for config validation.
   Live integration runs use `worker/e2e/run.sh`.
+- DB tests (`db::TestDb`) run on SQLite and, when `KY_TEST_POSTGRES_DSN` / `KY_TEST_MYSQL_DSN` are
+  set, PostgreSQL and MySQL. CI provides both services (`KY_TEST_REQUIRE_EXTERNAL_DB=1`) and
+  refuses to skip them.
 - Run `scripts/check-pqc-tls.sh`; from `worker/`, run `go test -race ./...` and
   `GODEBUG=fips140=on go test -count=1 -v -run PQ ./...`. CI uses `worker/go.mod`'s Go version.
 

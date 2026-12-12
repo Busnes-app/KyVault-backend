@@ -245,6 +245,13 @@ mod multi_tenant_route_tests {
     async fn multi_tenant_sso_org_routes_dispatch_only_fake_identifier() {
         use std::sync::{Arc, LazyLock};
 
+        // Other tests initialise CONFIG; only a fresh process makes the final check meaningful.
+        if !crate::util::in_own_process(
+            "api::multi_tenant_route_tests::multi_tenant_sso_org_routes_dispatch_only_fake_identifier",
+        ) {
+            return;
+        }
+
         use rocket::{http::Status, local::asynchronous::Client};
 
         let rocket = rocket::build()

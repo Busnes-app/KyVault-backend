@@ -445,6 +445,9 @@ mod tests {
 
     #[test]
     fn dns_setup_does_not_initialize_config() {
+        if !crate::util::in_own_process("http_client::tests::dns_setup_does_not_initialize_config") {
+            return;
+        }
         assert!(LazyLock::get(&CONFIG).is_none());
         drop(CustomDns::instance(false));
         assert!(LazyLock::get(&CONFIG).is_none());

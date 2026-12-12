@@ -246,3 +246,12 @@ pub fn hash_token(token: &str) -> String {
         format!("{HASH_PREFIX}{}", sha256_hex(token.as_bytes()))
     }
 }
+
+/// Raw 64-char lowercase hex SHA-256 of a refresh token, whether `token` is plaintext or
+/// already stored in `hash_token` (`sha256:<hex>`) form.
+pub fn token_sha256_hex(token: &str) -> String {
+    match token.strip_prefix(HASH_PREFIX) {
+        Some(hex) if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => hex.to_owned(),
+        _ => sha256_hex(token.as_bytes()),
+    }
+}

@@ -328,6 +328,7 @@ async fn get_restricted_export(headers: ExportHeaders, conn: DbConn) -> JsonResu
         ciphers.push(c.to_json(&host, &user.uuid, Some(&sync_data), CipherSyncType::User, &conn).await?);
     }
     let folders: Vec<Value> = Folder::find_by_user(&user.uuid, &conn).await.iter().map(Folder::to_json).collect();
+    let keyring = user.keyring_wrap(&conn).await;
 
     info!("AUDIT: User {} downloaded the restricted export (tenant {:?})", user.uuid, user.tenant_id);
 
@@ -342,6 +343,8 @@ async fn get_restricted_export(headers: ExportHeaders, conn: DbConn) -> JsonResu
             "parallelism": user.client_kdf_parallelism,
         },
         "key": user.akey,
+        "keyringUserKey": keyring.as_ref().map(|k| &k.0),
+        "keyringKeyVersion": keyring.as_ref().map(|k| k.1),
         "privateKey": user.private_key,
         "folders": folders,
         "ciphers": ciphers,

@@ -42,7 +42,7 @@ func (k *kyid) oidcRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, 200, map[string]any{
 			"issuer":                                issuer,
-			"authorization_endpoint":                issuer + "/authorize",
+			"authorization_endpoint":                k.authorizeBase() + "/authorize",
 			"token_endpoint":                        issuer + "/token",
 			"userinfo_endpoint":                     issuer + "/userinfo",
 			"jwks_uri":                              issuer + "/.well-known/jwks.json",
@@ -215,6 +215,78 @@ func (e *env) ssoSignInAs(t *testing.T, base string, claims map[string]any, devi
 	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "code_verifier": {verifier},
 		"client_id": {client}, "redirect_uri": {redirect}, "scope": {"api offline_access"},
 		"device_identifier": {device}, "device_name": {"e2e"}, "device_type": {deviceType}}
+	return call(t, "POST", base+"/identity/connect/token",
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form.Encode()))
+}
+
+// ssoSignInKeyring runs the hosted keyring web SSO sign-in flow through
+// POST /identity/connect/authorize/keyring with a canonical X-Wing keyring_pk.
+func (e *env) ssoSignInKeyring(t *testing.T, base string, claims map[string]any, device string) resp {
+	t.Helper()
+	pkBytes := make([]byte, 1216)
+	pkBytes[1215] = 1
+	keyringPK := b64(pkBytes)
+	orgID, _ := claims["org_id"].(string)
+	e.kyid.signIn(with(claims, "keyring_handoff", map[string]any{"delivered": true, "org_id": orgID}))
+
+	verifier := randHex(32)
+	sum := sha256.Sum256([]byte(verifier))
+	startForm := url.Values{"client_id": {"web"}, "redirect_uri": {webRedirect}, "response_type": {"code"},
+		"scope": {"api offline_access"}, "state": {"client-" + randHex(8)},
+		"code_challenge": {b64(sum[:])}, "code_challenge_method": {"S256"}, "keyring_pk": {keyringPK}}
+	req, err := http.NewRequest("POST", base+"/identity/connect/authorize/keyring", strings.NewReader(startForm.Encode()))
+	must(t, err)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	res, err := noRedirect.Do(req)
+	must(t, err)
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("POST /identity/connect/authorize/keyring: want 200, got %d %s", res.StatusCode, body)
+	}
+	var cookie string
+	for _, c := range res.Cookies() {
+		if !c.Secure {
+			t.Fatalf("keyring binding cookie %s is not Secure", c.Name)
+		}
+		cookie = c.Name + "=" + c.Value
+	}
+	var started struct {
+		URL string `json:"url"`
+	}
+	must(t, json.Unmarshal(body, &started))
+	toIdP, err := url.Parse(started.URL)
+	must(t, err)
+	if !strings.HasPrefix(toIdP.String(), issuer+"/authorize?") || toIdP.Query().Get("keyring_pk") != keyringPK {
+		t.Fatalf("authorize/keyring returned %s", toIdP)
+	}
+	hop := func(u, ck string) *http.Response {
+		t.Helper()
+		r, err := http.NewRequest("GET", u, nil)
+		must(t, err)
+		if ck != "" {
+			r.Header.Set("Cookie", ck)
+		}
+		resp, err := noRedirect.Do(r)
+		must(t, err)
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode/100 != 3 {
+			t.Fatalf("GET %s: want redirect, got %d %s", u, resp.StatusCode, b)
+		}
+		return resp
+	}
+	back, err := url.Parse(hop(kyidURL+"/authorize?"+toIdP.RawQuery, "").Header.Get("Location"))
+	must(t, err)
+	toClient, err := url.Parse(hop(base+back.RequestURI(), cookie).Header.Get("Location"))
+	must(t, err)
+	code := toClient.Query().Get("code")
+	if !strings.HasPrefix(toClient.String(), webRedirect+"?") || code == "" {
+		t.Fatalf("keyring oidc-signin redirected to %s", toClient)
+	}
+	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "code_verifier": {verifier},
+		"client_id": {"web"}, "redirect_uri": {webRedirect}, "scope": {"api offline_access"},
+		"device_identifier": {device}, "device_name": {"e2e"}, "device_type": {"10"}}
 	return call(t, "POST", base+"/identity/connect/token",
 		map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form.Encode()))
 }

@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use chrono::{NaiveDateTime, Utc};
 use data_encoding::BASE64URL;
 use derive_more::{Display, From};
@@ -6,10 +8,11 @@ use serde_json::Value;
 
 use crate::{
     api::{ApiResult, EmptyResult},
+    auth::RefreshJwtClaims,
     crypto,
     db::{
         DbConn, DbConnInner,
-        schema::{devices, tenants, users},
+        schema::{device_revocations, devices, tenants, users},
     },
     error::MapResult,
     util::{format_date, get_uuid},
@@ -227,6 +230,10 @@ impl Device {
                 .optional()
                 .map_res("Error loading device")?
             else {
+                // §7.6 V5 (hosted): a removed device's token was tombstoned in the same commit.
+                if multi_tenant && is_tombstoned(conn, device_token, now).map_res("Error loading device")? {
+                    err!(DEVICE_REVOKED);
+                }
                 err!("Invalid refresh token");
             };
 
@@ -277,23 +284,69 @@ impl Device {
         })
     }
 
-    pub async fn load_and_touch_for_refresh(
-        device_token: &str,
-        expected_tid: Option<&str>,
-        conn: &DbConn,
-    ) -> ApiResult<(Self, User)> {
-        let token = device_token.to_owned();
-        let expected_tid = expected_tid.map(ToOwned::to_owned);
+    /// The refresh grant up to the device: V2 (signature and issuer) comes first, so only a token
+    /// Vault signed can reach the V5 tombstone answer; it is never an oracle for a forged one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_tx(
+        conn: &mut DbConnInner,
+        refresh_token: &str,
+        issuer: &str,
+        ip: IpAddr,
+        now: NaiveDateTime,
+        multi_tenant: bool,
+        served_cells: &[String],
+        now_ts: i64,
+        max_authority_age_secs: i64,
+    ) -> ApiResult<(RefreshJwtClaims, Self, User)> {
+        let claims: RefreshJwtClaims = match crate::auth::decode_jwt(refresh_token, issuer.to_owned()) {
+            Err(err) => {
+                error!("Failed to decode refresh_token from {ip}: {err:?}");
+                err_silent!("Invalid refresh token")
+            }
+            Ok(claims) => claims,
+        };
+        if multi_tenant {
+            if claims.export_only.unwrap_or(false) {
+                err_code!("Export-only sessions cannot refresh ordinary vault tokens", 403);
+            }
+            crate::sso::validate_hosted_refresh_claims(&claims, now_ts)?;
+        }
+        let (device, user) = Self::load_and_touch_for_refresh_tx(
+            conn,
+            &claims.device_token,
+            claims.tid.as_deref(),
+            now,
+            multi_tenant,
+            served_cells,
+            now_ts,
+            max_authority_age_secs,
+        )?;
+        Ok((claims, device, user))
+    }
+
+    /// Every refresh failure is `invalid_grant`; a tombstoned device adds `ky_error` (§7.6 V5).
+    pub fn refresh_error_body(err: &crate::error::Error) -> Value {
+        if err.message() == DEVICE_REVOKED {
+            serde_json::json!({"error": "invalid_grant", "ky_error": "device_revoked"})
+        } else {
+            serde_json::json!({"error": "invalid_grant"})
+        }
+    }
+
+    pub async fn refresh(refresh_token: &str, ip: IpAddr, conn: &DbConn) -> ApiResult<(RefreshJwtClaims, Self, User)> {
+        let token = refresh_token.to_owned();
+        let issuer = crate::auth::JWT_LOGIN_ISSUER.to_string();
         let now = Utc::now().naive_utc();
         let now_ts = Utc::now().timestamp();
         let multi_tenant = crate::CONFIG.is_multi_tenant();
         let served_cells = crate::CONFIG.served_cells();
         let max_authority_age_secs = crate::CONFIG.tenancy_authority_max_age_secs();
         conn.run(move |conn| {
-            Self::load_and_touch_for_refresh_tx(
+            Self::refresh_tx(
                 conn,
                 &token,
-                expected_tid.as_deref(),
+                &issuer,
+                ip,
                 now,
                 multi_tenant,
                 &served_cells,
@@ -420,9 +473,15 @@ impl Device {
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        let tombstones = if crate::CONFIG.is_multi_tenant() {
+            Tombstones::KeepUser
+        } else {
+            Tombstones::Skip
+        };
+        let users = [user_uuid.to_string()];
+        let now = Utc::now().naive_utc();
         conn.run(move |conn| {
-            diesel::delete(devices::table.filter(devices::user_uuid.eq(user_uuid)))
-                .execute(conn)
+            conn.transaction(|conn| delete_devices_with_tombstones(conn, &users, tombstones, now))
                 .map_res("Error removing devices for user")
         })
         .await
@@ -664,3 +723,66 @@ pub struct DeviceId(String);
 
 #[derive(Clone, Debug, DieselNewType, Display, From, FromForm, Serialize, Deserialize, UuidFromParam)]
 pub struct PushId(pub String);
+
+/// Hosted tombstones live this long (Android spec: 100 days).
+const REVOCATION_DAYS: i64 = 100;
+/// The refresh error the token endpoint answers with `ky_error: "device_revoked"` (§7.6 V5).
+pub const DEVICE_REVOKED: &str = "This device was removed from the account";
+
+fn is_tombstoned(conn: &mut DbConnInner, device_token: &str, now: NaiveDateTime) -> QueryResult<bool> {
+    diesel::select(diesel::dsl::exists(
+        device_revocations::table
+            .find(crypto::sha256_hex(device_token.as_bytes()))
+            .filter(device_revocations::expires_at.gt(now)),
+    ))
+    .get_result(conn)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tombstones {
+    /// Single-tenant: no tombstones.
+    Skip,
+    /// Logout of every session or admin deletion: the tombstone names the user.
+    KeepUser,
+    /// Erasure and purge leave no user identifier behind.
+    Anonymous,
+}
+
+/// The one way devices are deleted (a source test forbids any other). In the caller's transaction
+/// it writes a tombstone per refresh token (SHA-256, 100 days), so a deleted phone learns it was
+/// revoked, then deletes the rows. PostgreSQL callers hold the user rows already; locking the
+/// device rows keeps `tenants -> users -> devices` and stops a refresh rotating a token meanwhile.
+pub fn delete_devices_with_tombstones(
+    conn: &mut DbConnInner,
+    users: &[String],
+    tombstones: Tombstones,
+    now: NaiveDateTime,
+) -> QueryResult<usize> {
+    let mut deleted = 0;
+    for chunk in users.chunks(1000) {
+        let of = || devices::table.filter(devices::user_uuid.eq_any(chunk));
+        if tombstones != Tombstones::Skip {
+            #[cfg(postgresql)]
+            #[allow(irrefutable_let_patterns, reason = "single-variant when only postgresql is compiled in")]
+            if let DbConnInner::Postgresql(pg) = conn {
+                of().select(devices::uuid).for_update().load::<String>(pg)?;
+            }
+            let rows: Vec<(String, String)> = of().select((devices::user_uuid, devices::refresh_token)).load(conn)?;
+            for (user, token) in rows {
+                let hash = crypto::token_sha256_hex(&token);
+                if device_revocations::table.find(&hash).count().get_result::<i64>(conn)? == 0 {
+                    diesel::insert_into(device_revocations::table)
+                        .values((
+                            device_revocations::refresh_token_hash.eq(hash),
+                            device_revocations::user_uuid.eq((tombstones == Tombstones::KeepUser).then_some(user)),
+                            device_revocations::revoked_at.eq(now),
+                            device_revocations::expires_at.eq(now + chrono::TimeDelta::days(REVOCATION_DAYS)),
+                        ))
+                        .execute(conn)?;
+                }
+            }
+        }
+        deleted += diesel::delete(of()).execute(conn)?;
+    }
+    Ok(deleted)
+}
