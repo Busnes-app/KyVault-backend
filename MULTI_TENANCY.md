@@ -49,8 +49,9 @@ Two processes share one PostgreSQL database:
     before upgrading. Only active, enabled staff snapshots in the original served cell apply.
     The worker skips other staff snapshots and the vault checks again before C4 fencing.
     The vault refuses staff purge requests and never finalises a prior staff purge.
-    A queued staff prefix sweep stays pending for operator review. Individual attachment and
-    Send cleanup continues. Single-tenant installations need no staff ID.
+    The vault withholds queued staff prefix sweeps from workers and ignores completion
+    acknowledgements for them. These rows stay pending for operator review. Individual
+    attachment and Send cleanup continues. Single-tenant installations need no staff ID.
   - **C4 (immutable placement):** Once an org's `home_region` is stored in `tenants`, it
     never changes. If a customer snapshot disagrees with stored `home_region`, the vault
     refuses the move, fences the tenant (clears `authority_refreshed_at`, bumps

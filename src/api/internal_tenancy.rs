@@ -196,7 +196,8 @@ async fn cleanup_pending(
     limit: Option<i64>,
 ) -> ApiResult<Json<ops::PendingResponse>> {
     let cells = CONFIG.served_cells();
-    Ok(Json(conn.run(move |c| ops::cleanup_pending(c, limit, &cells, now())).await?))
+    let staff_org_id = CONFIG.staff_org_id();
+    Ok(Json(conn.run(move |c| ops::cleanup_pending(c, limit, &cells, staff_org_id.as_deref(), now())).await?))
 }
 
 #[post("/cleanup/complete", data = "<data>")]

@@ -1107,6 +1107,7 @@ pub fn cleanup_pending(
     conn: &mut DbConnInner,
     limit: Option<i64>,
     served_cells: &[String],
+    staff_org_id: Option<&str>,
     now: i64,
 ) -> OpResult<PendingResponse> {
     ensure_served_cells_configured(served_cells)?;
@@ -1115,6 +1116,12 @@ pub fn cleanup_pending(
     let served_tenants = tenants::table.filter(tenants::home_region.eq_any(served_cells)).select(tenants::id);
     let items = tenant_pending_deletions::table
         .filter(tenant_pending_deletions::tenant_id.eq_any(served_tenants))
+        // Keep prior staff sweeps in the queue, outside the worker's page limit.
+        .filter(
+            tenant_pending_deletions::tenant_id
+                .ne_all(staff_org_id)
+                .or(tenant_pending_deletions::storage_kind.ne(KIND_TENANT_PREFIX)),
+        )
         .filter(
             tenant_pending_deletions::last_error
                 .is_null()
@@ -1192,19 +1199,26 @@ pub fn cleanup_complete(
             ensure_tenant_cell_served(conn, tid, served_cells)?;
         }
 
-        let mut affected: Vec<String> = tenant_pending_deletions::table
+        // A worker may be completing an older page. Apply the same exclusion before
+        // releasing reservations or deleting any queue rows.
+        let rows: Vec<(String, String)> = tenant_pending_deletions::table
             .filter(tenant_pending_deletions::id.eq_any(&req.completed_ids))
-            .select(tenant_pending_deletions::tenant_id)
-            .distinct()
+            .filter(
+                tenant_pending_deletions::tenant_id
+                    .ne_all(staff_org_id)
+                    .or(tenant_pending_deletions::storage_kind.ne(KIND_TENANT_PREFIX)),
+            )
+            .select((tenant_pending_deletions::id, tenant_pending_deletions::tenant_id))
             .load(conn)?;
-        affected.sort();
+        let completed: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+        let mut affected: Vec<&str> = rows.iter().map(|(_, tid)| tid.as_str()).collect();
+        affected.sort_unstable();
+        affected.dedup();
         drop_abandoned_v2_rows(conn, &all_ids)?;
-        let completed: Vec<&str> = req.completed_ids.iter().map(String::as_str).collect();
         release_pending_reservations(conn, &completed)?;
-        resp.deleted = diesel::delete(
-            tenant_pending_deletions::table.filter(tenant_pending_deletions::id.eq_any(&req.completed_ids)),
-        )
-        .execute(conn)?;
+        resp.deleted =
+            diesel::delete(tenant_pending_deletions::table.filter(tenant_pending_deletions::id.eq_any(&completed)))
+                .execute(conn)?;
         for f in &req.failed {
             let err: String = f.error.chars().take(MAX_ERROR_LEN).collect();
             resp.failed_updated += diesel::update(tenant_pending_deletions::table.find(&f.id))
@@ -1216,24 +1230,24 @@ pub fn cleanup_complete(
         }
         for tid in affected {
             // Acknowledgements can belong to a purge queued before the staff ID was configured.
-            if is_staff_org(staff_org_id, &tid) {
+            if is_staff_org(staff_org_id, tid) {
                 continue;
             }
-            let Some(t) = lock_tenant(conn, &tid)? else {
+            let Some(t) = lock_tenant(conn, tid)? else {
                 continue;
             };
             if (t.status == STATUS_PURGE_PENDING || t.status == STATUS_ERASING)
-                && pending_count(conn, &tid)? == 0
-                && vault_rows_purged(conn, &tid)?
+                && pending_count(conn, tid)? == 0
+                && vault_rows_purged(conn, tid)?
             {
-                diesel::update(tenants::table.find(&tid))
+                diesel::update(tenants::table.find(tid))
                     .set((
                         tenants::status.eq(STATUS_DELETED),
                         tenants::erased_at.eq(Some(naive(now))),
                         tenants::updated_at.eq(naive(now)),
                     ))
                     .execute(conn)?;
-                resp.finalized_tenant_ids.push(tid);
+                resp.finalized_tenant_ids.push(tid.to_owned());
             }
         }
         Ok(resp)
@@ -2201,10 +2215,10 @@ mod tests {
         // Re-run is idempotent: no duplicate prefix sweep.
         assert_eq!(purge_begin(c, "ta", ISS, &cells(), None, NOW).unwrap().0.pending_deletions, 3);
 
-        let items = cleanup_pending(c, Some(2), &cells(), NOW).unwrap().items;
+        let items = cleanup_pending(c, Some(2), &cells(), None, NOW).unwrap().items;
         assert_eq!(items.len(), 2);
         let all: Vec<String> =
-            cleanup_pending(c, None, &cells(), NOW).unwrap().items.into_iter().map(|i| i.id).collect();
+            cleanup_pending(c, None, &cells(), None, NOW).unwrap().items.into_iter().map(|i| i.id).collect();
         let r = cleanup_complete(
             c,
             &CompleteRequest {
@@ -2672,7 +2686,7 @@ mod tests {
         purge_begin(c, "t1", ISS, &cells(), None, NOW).unwrap();
         assert_eq!(users::table.filter(users::tenant_id.eq("t1")).count().get_result::<i64>(c).unwrap(), 0);
         let ids: Vec<String> =
-            cleanup_pending(c, None, &cells(), NOW).unwrap().items.into_iter().map(|i| i.id).collect();
+            cleanup_pending(c, None, &cells(), None, NOW).unwrap().items.into_iter().map(|i| i.id).collect();
         assert_eq!(complete(c, ids), ["t1"]);
         assert_eq!(tenant(c, "t1").status, STATUS_DELETED);
     }
@@ -2866,7 +2880,7 @@ mod tests {
             );
         }
         let ids = |c: &mut DbConnInner| -> Vec<String> {
-            cleanup_pending(c, Some(2), &cells(), NOW).unwrap().items.into_iter().map(|i| i.id).collect()
+            cleanup_pending(c, Some(2), &cells(), None, NOW).unwrap().items.into_iter().map(|i| i.id).collect()
         };
         assert_eq!(ids(c), ["pd-1", "pd-2"]);
         let fail = |id: &str| FailedItem {
@@ -2988,7 +3002,7 @@ mod tests {
         assert_eq!(purge_begin(c, "foreign", ISS, &served, None, NOW).unwrap_err().error_code(), 403);
 
         // 6. cleanup_pending hides foreign items; cleanup_complete rejects foreign item with 403.
-        assert!(cleanup_pending(c, None, &served, NOW).unwrap().items.is_empty());
+        assert!(cleanup_pending(c, None, &served, None, NOW).unwrap().items.is_empty());
         assert_eq!(
             cleanup_complete(
                 c,
@@ -3090,7 +3104,7 @@ mod tests {
         purge_begin(c, "t2", ISS, &multi, None, NOW).unwrap();
 
         let mut keys: Vec<String> =
-            cleanup_pending(c, None, &multi, NOW).unwrap().items.into_iter().map(|i| i.object_key).collect();
+            cleanup_pending(c, None, &multi, None, NOW).unwrap().items.into_iter().map(|i| i.object_key).collect();
         keys.sort();
         assert_eq!(
             keys,
@@ -3216,7 +3230,7 @@ mod tests {
         diesel::insert_into(tenant_pending_deletions::table).values(&staged).execute(c).unwrap();
 
         // While upload is actively in flight, worker does not see it.
-        assert!(cleanup_pending(c, None, &served, NOW).unwrap().items.is_empty());
+        assert!(cleanup_pending(c, None, &served, None, NOW).unwrap().items.is_empty());
 
         // Simulating a mid-upload cipher deletion causes attachment insert to fail its FK constraint.
         let att_fail = Attachment::new(
@@ -3236,14 +3250,17 @@ mod tests {
         assert!(tenant_pending_deletions::table.find("pd-staged").first::<TenantPendingDeletion>(c).is_ok());
 
         // After the staging grace expires (e.g. process crash), cleanup_pending exposes it automatically.
-        assert_eq!(cleanup_pending(c, None, &served, NOW + UPLOAD_STAGING_GRACE_SECS + 1).unwrap().items.len(), 1);
+        assert_eq!(
+            cleanup_pending(c, None, &served, None, NOW + UPLOAD_STAGING_GRACE_SECS + 1).unwrap().items.len(),
+            1
+        );
 
         // Activating the row on failure exposes it immediately at NOW.
         diesel::update(tenant_pending_deletions::table.find("pd-staged"))
             .set(tenant_pending_deletions::last_error.eq(None::<String>))
             .execute(c)
             .unwrap();
-        assert_eq!(cleanup_pending(c, None, &served, NOW).unwrap().items.len(), 1);
+        assert_eq!(cleanup_pending(c, None, &served, None, NOW).unwrap().items.len(), 1);
 
         // Happy path: with a real cipher, saving the attachment atomically clears the staged row.
         cipher(c, "c1", Some("u1"), None, "t1");
@@ -3813,7 +3830,7 @@ mod tests {
             created_at: naive(NOW),
         };
         diesel::insert_into(tenant_pending_deletions::table).values(&staged).execute(&mut setup).unwrap();
-        assert!(cleanup_pending(&mut setup, None, &served, NOW).unwrap().items.is_empty());
+        assert!(cleanup_pending(&mut setup, None, &served, None, NOW).unwrap().items.is_empty());
 
         // Run the v2 object write and concurrent attachment deletion across two threads synchronized
         // with barriers so deletion deterministically occurs mid-write.
@@ -3877,7 +3894,7 @@ mod tests {
             .execute(&mut setup)
             .unwrap();
 
-        let pending = cleanup_pending(&mut setup, None, &served, NOW).unwrap().items;
+        let pending = cleanup_pending(&mut setup, None, &served, None, NOW).unwrap().items;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, pending_id);
         assert_eq!(pending[0].object_key, object_key);
@@ -3898,7 +3915,10 @@ mod tests {
         assert_eq!(done.deleted, 1);
         assert!(!object_path.exists());
         assert!(
-            cleanup_pending(&mut setup, None, &served, NOW + UPLOAD_STAGING_GRACE_SECS + 1).unwrap().items.is_empty()
+            cleanup_pending(&mut setup, None, &served, None, NOW + UPLOAD_STAGING_GRACE_SECS + 1)
+                .unwrap()
+                .items
+                .is_empty()
         );
         assert_eq!(attachments::table.count().get_result::<i64>(&mut setup).unwrap(), 0);
         assert_eq!(tenant(&mut setup, "t1").storage_reserved_bytes, 0);
@@ -4066,8 +4086,8 @@ mod tests {
         // Crash after admission: nothing releases on the request path.
         let crashed = begin(c, "crashed", 1_100).unwrap();
         assert_eq!(tenant(c, "t1").storage_reserved_bytes, 1_500);
-        assert!(cleanup_pending(c, None, &cells(), NOW).unwrap().items.is_empty());
-        let reclaim = cleanup_pending(c, None, &cells(), NOW + UPLOAD_STAGING_GRACE_SECS + 1).unwrap();
+        assert!(cleanup_pending(c, None, &cells(), None, NOW).unwrap().items.is_empty());
+        let reclaim = cleanup_pending(c, None, &cells(), None, NOW + UPLOAD_STAGING_GRACE_SECS + 1).unwrap();
         assert_eq!(reclaim.items.len(), 1);
         let done = CompleteRequest {
             completed_ids: vec![crashed.pending_cleanup_id],
@@ -4096,7 +4116,7 @@ mod tests {
 
         // The upload outlives its grace and the worker picks up its cleanup row.
         let slow = begin(c, "att", 1_100).unwrap();
-        let job = cleanup_pending(c, None, &cells(), late).unwrap();
+        let job = cleanup_pending(c, None, &cells(), None, late).unwrap();
         assert_eq!(job.items.len(), 1);
 
         // A retry would write the same object key the worker is about to delete.
@@ -4236,7 +4256,7 @@ mod tests {
         assert_eq!(row_bytes, 910);
 
         // A crash here is reclaimed through that row.
-        let reclaim = cleanup_pending(c, None, &cells(), NOW + UPLOAD_STAGING_GRACE_SECS + 1).unwrap();
+        let reclaim = cleanup_pending(c, None, &cells(), None, NOW + UPLOAD_STAGING_GRACE_SECS + 1).unwrap();
         assert_eq!(reclaim.items.len(), 1);
         let done = CompleteRequest {
             completed_ids: vec![lease.pending_cleanup_id],
@@ -4256,7 +4276,7 @@ mod tests {
         // Both uploads crash after admission; the worker reclaims them after the grace.
         let done = begin(c, "done", 1_100).unwrap();
         let failed = begin(c, "failed", 1_100).unwrap();
-        assert_eq!(cleanup_pending(c, None, &cells(), late).unwrap().items.len(), 2);
+        assert_eq!(cleanup_pending(c, None, &cells(), None, late).unwrap().items.len(), 2);
         let report = CompleteRequest {
             completed_ids: vec![done.pending_cleanup_id.clone()],
             failed: vec![FailedItem {
@@ -4271,7 +4291,7 @@ mod tests {
         assert_eq!(committed_bytes(c, "t1").unwrap(), before - 2 * 101);
         assert!(tenant(c, "t1").storage_dirty, "dropping counted rows is reported");
         // The failed delete is retried, but no row is left for it to reconcile.
-        assert_eq!(cleanup_pending(c, None, &cells(), late).unwrap().items.len(), 1);
+        assert_eq!(cleanup_pending(c, None, &cells(), None, late).unwrap().items.len(), 1);
 
         // A late write may land after the worker's delete, so its object is queued again; the
         // failed one is still pending, so it is left to that row. Neither can commit afterwards.
@@ -4282,7 +4302,7 @@ mod tests {
         assert_eq!(abandon(c, &failed, "failed"), Abandoned::LeftAlone);
         let key = v2_att("done").get_file_path_in_cell(Some(&tenant(c, "t1").home_region)).unwrap();
         let queued: Vec<String> =
-            cleanup_pending(c, None, &cells(), late).unwrap().items.into_iter().map(|i| i.object_key).collect();
+            cleanup_pending(c, None, &cells(), None, late).unwrap().items.into_iter().map(|i| i.object_key).collect();
         assert!(queued.contains(&key), "{queued:?}");
         assert!(begin(c, "done", 1_100).is_err());
     }
@@ -4357,10 +4377,10 @@ mod tests {
         assert_eq!(attachments::table.find("att").count().get_result::<i64>(c).unwrap(), 0);
         assert_eq!(tenant(c, "t1").storage_reserved_bytes, 0);
         // Visible to the worker at once, not after the grace.
-        assert_eq!(cleanup_pending(c, None, &cells(), NOW).unwrap().items.len(), 1);
+        assert_eq!(cleanup_pending(c, None, &cells(), None, NOW).unwrap().items.len(), 1);
         // A second abandon leaves the already queued row alone.
         assert_eq!(abandon(c), Abandoned::LeftAlone);
-        assert_eq!(cleanup_pending(c, None, &cells(), NOW).unwrap().items.len(), 1);
+        assert_eq!(cleanup_pending(c, None, &cells(), None, NOW).unwrap().items.len(), 1);
     }
 
     #[test]
@@ -4372,7 +4392,7 @@ mod tests {
         Tenant::cancel_upload_inner(c, "t1", &lease.pending_cleanup_id).unwrap();
         // Reservation back, nothing for the worker to delete, the attachment row kept.
         assert_eq!(tenant(c, "t1").storage_reserved_bytes, 0);
-        assert!(cleanup_pending(c, None, &cells(), NOW).unwrap().items.is_empty());
+        assert!(cleanup_pending(c, None, &cells(), None, NOW).unwrap().items.is_empty());
         assert_eq!(tenant_pending_deletions::table.count().get_result::<i64>(c).unwrap(), 0);
         assert_eq!(attachments::table.find("att").count().get_result::<i64>(c).unwrap(), 1);
     }
@@ -4413,7 +4433,7 @@ mod tests {
         Tenant::delete_attachment_queuing_cleanup_inner(c, "t1", &v2_att("att"), &key, NOW).unwrap();
         assert_eq!(attachments::table.find("att").count().get_result::<i64>(c).unwrap(), 0);
         assert!(tenant(c, "t1").storage_dirty, "a suspended tenant must still report the drop");
-        let pending = cleanup_pending(c, None, &cells(), NOW).unwrap().items;
+        let pending = cleanup_pending(c, None, &cells(), None, NOW).unwrap().items;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].object_key, key);
 
@@ -4624,21 +4644,50 @@ mod tests {
     }
 
     #[test]
-    fn staff_org_cleanup_cannot_finalize_a_prior_purge() {
+    fn staff_org_cleanup_keeps_prior_prefix_pending() {
         let c = &mut test_sqlite_conn();
         // Both sweeps predate configuration of the staff ID.
-        for tid in ["staff", "cust"] {
+        for (tid, at) in [("staff", NOW), ("cust", NOW + 1)] {
             active_tenant(c, tid);
-            purge_begin(c, tid, ISS, &cells(), None, NOW).unwrap();
+            purge_begin(c, tid, ISS, &cells(), None, at).unwrap();
         }
-        let items = cleanup_pending(c, None, &cells(), NOW).unwrap().items;
+        let prior = cleanup_pending(c, None, &cells(), None, NOW + 2).unwrap().items;
+        assert_eq!(prior.len(), 2);
+        assert_eq!(prior[0].tenant_id, "staff");
+        let visible = cleanup_pending(c, Some(1), &cells(), Some("staff"), NOW + 2).unwrap().items;
+        let req = CompleteRequest {
+            completed_ids: prior.iter().map(|i| i.id.clone()).collect(),
+            failed: vec![],
+        };
+        let r = cleanup_complete(c, &req, &cells(), Some("staff"), NOW + 3).unwrap();
+        assert_eq!(r.finalized_tenant_ids, vec!["cust"]);
+        let remaining = cleanup_pending(c, None, &cells(), None, NOW + 4).unwrap().items;
+        assert_eq!((visible.len(), r.deleted, remaining.len()), (1, 1, 1));
+        assert_eq!(visible[0].id, prior[1].id, "filter before applying the page limit");
+        assert_eq!(remaining[0].id, prior[0].id);
+        assert!(cleanup_pending(c, None, &cells(), Some("staff"), NOW + 4).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn staff_org_cleanup_cannot_finalize_a_prior_purge() {
+        let c = &mut test_sqlite_conn();
+        active_tenant(c, "staff");
+        // Only individual files remain from an earlier purge.
+        exec(c, "UPDATE tenants SET status = 'purge_pending' WHERE id = 'staff'");
+        let files = [
+            pending("staff", None, KIND_ATTACHMENT, attachment_object_key(REGION, "staff", "c", "a"), naive(NOW)),
+            pending("staff", None, KIND_SEND, send_object_key(REGION, "staff", "s", "f"), naive(NOW)),
+        ];
+        insert_pending(c, &files).unwrap();
+        let items = cleanup_pending(c, None, &cells(), Some("staff"), NOW).unwrap().items;
         assert_eq!(items.len(), 2);
         let req = CompleteRequest {
             completed_ids: items.into_iter().map(|i| i.id).collect(),
             failed: vec![],
         };
         let r = cleanup_complete(c, &req, &cells(), Some("staff"), NOW + 1).unwrap();
-        assert_eq!(r.finalized_tenant_ids, vec!["cust"]);
+        assert_eq!(r.deleted, 2);
+        assert!(r.finalized_tenant_ids.is_empty());
         let t = tenant(c, "staff");
         assert_eq!(t.status, STATUS_PURGE_PENDING);
         assert!(t.erased_at.is_none());
