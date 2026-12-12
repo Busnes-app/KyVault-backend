@@ -31,8 +31,7 @@ type Config struct {
 	// Cells is the set of home_region slugs this deployment serves (KY_CELLS, C1/C2/C5).
 	Cells []string
 
-	// StaffOrgID is the optional platform staff organization ID (KY_STAFF_ORG_ID);
-	// never transitioned to deleted/purge_pending or purged.
+	// StaffOrgID is the required platform staff organization ID (KY_STAFF_ORG_ID).
 	StaffOrgID string
 
 	// Rust vault private management API.
@@ -182,8 +181,8 @@ func (c Config) Validate() error {
 	if err := ValidateCells(c.Cells); err != nil {
 		errs = append(errs, fmt.Errorf("KY_CELLS: %w", err))
 	}
-	if c.StaffOrgID != "" && !IsValidTenantID(c.StaffOrgID) {
-		errs = append(errs, fmt.Errorf("KY_STAFF_ORG_ID: invalid tenant ID %q", c.StaffOrgID))
+	if !IsValidTenantID(c.StaffOrgID) {
+		errs = append(errs, errors.New("KY_STAFF_ORG_ID: a valid tenant ID is required"))
 	}
 	if c.DatabaseURL != "" && !strings.HasPrefix(c.DatabaseURL, "postgres://") && !strings.HasPrefix(c.DatabaseURL, "postgresql://") {
 		errs = append(errs, errors.New("DATABASE_URL must be a PostgreSQL connection string"))

@@ -33,7 +33,7 @@ type Syncer struct {
 	State     state.Store
 	// Cells is the set of home_region slugs this deployment serves (KY_CELLS).
 	Cells []string
-	// StaffOrgID is the optional platform staff org ID (KY_STAFF_ORG_ID).
+	// StaffOrgID is the required platform staff org ID (KY_STAFF_ORG_ID).
 	StaffOrgID string
 	// Issuer is the OIDC issuer; KyIdentity subjects are only unique within it.
 	Issuer string
@@ -94,8 +94,8 @@ func (s *Syncer) Reconcile(ctx context.Context, fromZero bool) error {
 	if err := config.ValidateCells(s.Cells); err != nil {
 		return fmt.Errorf("worker KY_CELLS invalid: %w", err)
 	}
-	if s.StaffOrgID != "" && !config.IsValidTenantID(s.StaffOrgID) {
-		return fmt.Errorf("worker KY_STAFF_ORG_ID invalid: %q", s.StaffOrgID)
+	if !config.IsValidTenantID(s.StaffOrgID) {
+		return errors.New("worker KY_STAFF_ORG_ID invalid")
 	}
 	h, err := s.Vault.Health(ctx)
 	if err != nil {
@@ -144,16 +144,25 @@ func (s *Syncer) SyncOrgs(ctx context.Context, fromZero bool) error {
 		// Filter to orgs served by this deployment plus previously-served orgs whose
 		// home_region mutated (so the vault executes C4 fencing without mutating home_region).
 		filtered := make([]suitedir.Org, 0, len(orgs))
+		// Remember foreign customer orgs for erasure routing, but never pin a rejected staff snapshot.
+		remember := orgs[:0]
+		var staffCell string
 		for _, o := range orgs {
-			if s.isStaffOrg(o.ID) && (o.Status == "deleted" || o.Status == "deletion_scheduled") {
-				s.log().Error("refusing org deletion for configured staff org",
-					"org_id", o.ID, "status", o.Status, "revision", o.Revision)
-				continue
-			}
 			knownCell, known, err := s.State.KnownOrgCell(ctx, o.ID)
 			if err != nil {
 				return fmt.Errorf("read known org cell for %s: %w", o.ID, err)
 			}
+			if s.isStaffOrg(o.ID) {
+				if known {
+					staffCell = knownCell
+				}
+				if o.Status != "active" || !o.Enabled || (staffCell != "" && staffCell != o.HomeRegion) {
+					s.log().Error("refusing inactive or moved snapshot for configured staff org", "revision", o.Revision)
+					continue
+				}
+				staffCell = o.HomeRegion
+			}
+			remember = append(remember, o)
 			if s.servesCell(o.HomeRegion) || (known && s.servesCell(knownCell)) {
 				filtered = append(filtered, o)
 			}
@@ -166,7 +175,7 @@ func (s *Syncer) SyncOrgs(ctx context.Context, fromZero bool) error {
 				return err
 			}
 		}
-		for _, o := range orgs {
+		for _, o := range remember {
 			if err := s.State.RememberOrgCell(ctx, o.ID, o.HomeRegion); err != nil {
 				return fmt.Errorf("remember org cell for %s: %w", o.ID, err)
 			}

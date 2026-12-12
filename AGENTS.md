@@ -29,6 +29,10 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
   Public images get features only from Cargo defaults, `Dockerfile`, `docker/` and
   publishing workflows; `scripts/check-public-image-features.sh` refuses either
   feature there and `scripts/test-check-public-image-features.sh` proves it.
+- Multi-tenant replicas and the worker require the same `KY_STAFF_ORG_ID`.
+  Only active, enabled staff snapshots in the original served cell may apply.
+  Keep staff out of tenant fencing, purge, prefix sweeps and purge finalization,
+  including cleanup queued before configuration. Individual object cleanup still runs.
 - `docker/Dockerfile.debian` pins its Debian images by digest and apt to one
   `debian_snapshot` (`docker/DockerSettings.yaml`); edit `Dockerfile.j2`, then `make` in `docker/`.
   `publish-main.yml` pushes `ghcr.io/busnes-app/kyvault-backend:<full sha>` once for each main

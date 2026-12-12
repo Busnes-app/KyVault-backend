@@ -45,8 +45,14 @@ Two processes share one PostgreSQL database:
   `eu-west-1`, read from KyIdentity's `/api/suite/orgs` `home_region`, never from a token).
   One deployment serves 1–32 cells configured in `KY_CELLS` (shared tables keyed by
   `tenant_id`, never a database or schema per org).
+  - **Staff organisation:** Set the same `KY_STAFF_ORG_ID` on every replica and the worker
+    before upgrading. Only active, enabled staff snapshots in the original served cell apply.
+    The worker skips other staff snapshots and the vault checks again before C4 fencing.
+    The vault refuses staff purge requests and never finalises a prior staff purge.
+    A queued staff prefix sweep stays pending for operator review. Individual attachment and
+    Send cleanup continues. Single-tenant installations need no staff ID.
   - **C4 (immutable placement):** Once an org's `home_region` is stored in `tenants`, it
-    never changes. If an incoming snapshot disagrees with stored `home_region`, the vault
+    never changes. If a customer snapshot disagrees with stored `home_region`, the vault
     refuses the move, fences the tenant (clears `authority_refreshed_at`, bumps
     `access_epoch`, zeroes the storage grant, rotates stamps/refresh tokens, kicks sockets),
     and reports it in `region_mismatch_tenant_ids` while the worker logs `CELL MISMATCH (C4)`.
@@ -235,13 +241,13 @@ and an unset or weak one gets `503`. After 10 failed checks in a minute a peer a
 
 | Route | Does |
 | --- | --- |
-| `GET health` | `{status, multi_tenant, cells}` |
-| `POST orgs/reconcile` | Applies KyIdentity org snapshots for served cells (`KY_CELLS`). Refuses unserved-cell orgs with `403` (C5). A stored tenant whose incoming `home_region` changed is never mutated: it is fenced and returned in `region_mismatch_tenant_ids` (C4). A newly non-active org is fenced: `access_epoch` +1, grant zeroed, every user's stamp and refresh tokens rotated, sockets kicked. `deleted` becomes `purge_pending`. Tombstoned tenants are never resurrected. |
+| `GET health` | `{status, multi_tenant, cells, staff_org_id}` |
+| `POST orgs/reconcile` | Applies KyIdentity org snapshots for served cells (`KY_CELLS`). Refuses unserved-cell orgs with `403` (C5). Staff snapshots follow the exception above. A customer region mismatch fences the tenant without changing its stored region and returns its ID in `region_mismatch_tenant_ids` (C4). Fencing a newly inactive customer increments `access_epoch`, zeroes the grant, rotates user stamps and refresh tokens, and disconnects sockets. `deleted` becomes `purge_pending`. Tombstoned tenants are never resurrected. |
 | `POST users/logout` | Rotates stamp and refresh tokens of the exact `{issuer}/{subject}` SSO link (optionally within one tenant); refuses unserved-cell tenants with `403`. |
 | `POST users/sync` | `user.created/updated/deleted`: disable/re-enable, rename. Erased subjects answer `erased_tombstone`. Refuses unserved-cell tenants with `403`. |
 | `POST users/erase` | Records the permanent tombstone, queues the user's cell-scoped objects, deletes personal data. Organisation ciphers, collections and other members stay. Refuses unserved-cell tenants with `403`. |
-| `POST tenants/<id>/purge/begin` | Queues every tenant object plus a `cells/<cell>/tenants/<id>/` sweep, tombstones all subjects, deletes all tenant rows. Status `purge_pending`. Refuses unserved-cell tenants with `403`. |
-| `GET cleanup/pending`, `POST cleanup/complete` | The durable `tenant_pending_deletions` queue. Rows go only when the worker reports a verified deletion. Failures bump `attempts`. When a `purge_pending` tenant's queue is empty it is finalised to `deleted` with `erased_at`. |
+| `POST tenants/<id>/purge/begin` | Refuses the staff org with `403`. Queues every customer tenant object plus a `cells/<cell>/tenants/<id>/` sweep, tombstones all subjects, deletes all tenant rows. Status `purge_pending`. Refuses unserved-cell tenants with `403`. |
+| `GET cleanup/pending`, `POST cleanup/complete` | The durable `tenant_pending_deletions` queue. Rows go only when the worker reports a verified deletion. Failures bump `attempts`. When a `purge_pending` customer tenant's queue is empty it is finalised to `deleted` with `erased_at`. |
 | `POST storage/prepare`, `POST storage/apply` | The storage-grant exchange (below) |
 | `POST storage/repair-seq` | Operator recovery for a `stale` sequence: sets the next report seq, which must exceed the current one. Refuses unserved-cell tenants with `403`. |
 
@@ -275,11 +281,11 @@ Built on `github.com/Busnes-app/ky-primitives`: `suitedir` (KyIdentity
 `/api/suite/{orgs,erased,storage}` with `client_secret_basic`), `syncauth` (signed webhooks)
 and `oidcverify` (RS256 back-channel logout).
 
-- **Startup** verifies the vault's `/internal/tenancy/v1/health` `cells` matches the worker's
-  `KY_CELLS`, then reconciles orgs and erased subjects before `/readyz` turns ready and
+- **Startup** checks the vault's `/internal/tenancy/v1/health` response for matching
+  `cells` and `staff_org_id`, then reconciles orgs and erased subjects before `/readyz` turns ready and
   webhooks are accepted.
 - **Orgs** are polled from the saved cursor. Orgs outside `KY_CELLS` are skipped (C5),
-  except previously-served orgs whose `home_region` changed (forwarded so the vault executes
+  except previously-served customer orgs whose `home_region` changed (forwarded so the vault executes
   C4 fencing and logs `CELL MISMATCH (C4)`). Each served org's initial cell is recorded
   immutably in `worker_known_orgs`. `purge_required` tenants go to `purge/begin`. The cursor
   is saved only after the vault accepted the page.
@@ -311,6 +317,7 @@ and `oidcverify` (RS256 back-channel logout).
 | --- | --- | --- |
 | `TENANCY_MODE` | `single` | `multi` enables everything above. The `hosted` build refuses anything else |
 | `EMAIL_CHANGE_ALLOWED` | `true` | Must be `false` in multi mode |
+| `KY_STAFF_ORG_ID` | required | Platform staff organisation ID matching `^[A-Za-z0-9_-]{1,128}$` |
 | `KY_CELLS` | — | Comma-separated list of 1–32 cell slugs this deployment serves (e.g. `eu-west-1,eu-west-2`); orgs homed elsewhere are refused with `403` (C5) |
 | `TENANCY_INTERNAL_API_SECRET` | — | ≥ 64 chars, at least 10 distinct (`openssl rand -hex 32`), shared with the worker |
 | `TENANCY_INTERNAL_LISTEN` | — | Private `ip:port` for `/internal/tenancy/v1/*`, not `ROCKET_PORT` |
@@ -331,6 +338,7 @@ Plus the Vaultwarden SSO settings (`SSO_ENABLED`, `SSO_ONLY`, `SSO_AUTHORITY`,
 | Variable | Default | |
 | --- | --- | --- |
 | `DATABASE_URL` | required | The vault's PostgreSQL (worker tables only) |
+| `KY_STAFF_ORG_ID` | required | Same staff organisation ID as the vault replicas |
 | `KY_CELLS` | required | Comma-separated list of 1–32 cell slugs; must match the vault replicas' `KY_CELLS` |
 | `VAULT_INTERNAL_API_URL` | required | A replica's `TENANCY_INTERNAL_LISTEN` base URL. `https` anywhere, plain `http` only to loopback, private or single-label hosts. |
 | `TENANCY_INTERNAL_API_SECRET` | required | Same as the replicas |

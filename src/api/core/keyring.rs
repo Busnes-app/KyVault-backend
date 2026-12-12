@@ -1627,6 +1627,7 @@ pub(crate) mod db_tests {
             let env = [
                 ("TENANCY_MODE", "multi"),
                 ("KY_CELLS", CELL),
+                ("KY_STAFF_ORG_ID", "staff"),
                 ("SSO_ENABLED", "true"),
                 ("SSO_ONLY", "true"),
                 ("SSO_CLIENT_ID", "kyvault-client"),

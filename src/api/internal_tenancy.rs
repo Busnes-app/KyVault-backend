@@ -206,7 +206,8 @@ async fn cleanup_complete(
     data: Json<ops::CompleteRequest>,
 ) -> ApiResult<Json<ops::CompleteResponse>> {
     let cells = CONFIG.served_cells();
-    Ok(Json(conn.run(move |c| ops::cleanup_complete(c, &data, &cells, now())).await?))
+    let staff_org_id = CONFIG.staff_org_id();
+    Ok(Json(conn.run(move |c| ops::cleanup_complete(c, &data, &cells, staff_org_id.as_deref(), now())).await?))
 }
 
 #[post("/storage/prepare", data = "<data>")]
