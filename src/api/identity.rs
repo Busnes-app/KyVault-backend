@@ -1,10 +1,10 @@
 use chrono::Utc;
 use num_traits::FromPrimitive;
 use rocket::{
-    Route,
+    Either, Route,
     form::{Form, FromForm},
     http::{Accept, Cookie, CookieJar, MediaType, SameSite},
-    response::Redirect,
+    response::{Redirect, content::RawHtml},
     serde::json::Json,
 };
 use serde_json::Value;
@@ -15,7 +15,7 @@ use crate::{
         ApiResult, EmptyResult, JsonResult,
         core::{
             accounts::{PreloginData, RegisterData, kdf_upgrade, prelogin, register},
-            keyring, log_user_event,
+            keyring, log_user_event, step_up,
             two_factor::{
                 authenticator, duo_oidc, email, enforce_2fa_policy, is_twofactor_provider_usable, webauthn, yubikey,
             },
@@ -1116,6 +1116,7 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
                 | TwoFactorType::EmailVerificationChallenge
                 | TwoFactorType::OrganizationDuo
                 | TwoFactorType::ProtectedActions
+                | TwoFactorType::StepUp
                 | TwoFactorType::RecoveryCode
                 | TwoFactorType::Remember
                 | TwoFactorType::U2f
@@ -1328,12 +1329,23 @@ fn prevalidate() -> JsonResult {
 
 const SSO_BINDING_COOKIE: &str = "VW_SSO_BINDING";
 
+type SignInReply = ApiResult<Either<Redirect, Either<RawHtml<String>, keyring::StepUpPage>>>;
+
 #[get("/connect/oidc-signin?<code>&<state>", rank = 1)]
-async fn oidcsignin(code: OIDCCode, state: String, cookies: &CookieJar<'_>, mut conn: DbConn) -> SigninResult {
-    oidcsignin_redirect(state, code, None, cookies, &mut conn).await
+async fn oidcsignin(code: OIDCCode, state: String, cookies: &CookieJar<'_>, mut conn: DbConn) -> SignInReply {
+    let decoded = sso::decode_state(&state)?;
+    if step_up::is_step_up_state(&decoded) {
+        return Ok(Either::Right(Either::Left(
+            step_up::callback(&decoded, Some(code.to_string()), cookies, &conn).await,
+        )));
+    }
+    oidcsignin_redirect(state, code, None, cookies, &mut conn).await.map(|r| match r {
+        Either::Left(redir) => Either::Left(redir),
+        Either::Right(page) => Either::Right(Either::Right(page)),
+    })
 }
 
-type SigninResult = ApiResult<rocket::Either<Redirect, keyring::StepUpPage>>;
+type SigninResult = ApiResult<Either<Redirect, keyring::StepUpPage>>;
 
 // Bitwarden client appear to only care for code and state
 // We save the error in the database and set the encoded state as the code to be able to retrieve them later on
@@ -1345,7 +1357,11 @@ async fn oidcsignin_error(
     error_description: Option<String>,
     cookies: &CookieJar<'_>,
     mut conn: DbConn,
-) -> SigninResult {
+) -> SignInReply {
+    let decoded = sso::decode_state(&state)?;
+    if step_up::is_step_up_state(&decoded) {
+        return Ok(Either::Right(Either::Left(step_up::callback(&decoded, None, cookies, &conn).await)));
+    }
     oidcsignin_redirect(
         state.clone(),
         state.into(),
@@ -1357,6 +1373,10 @@ async fn oidcsignin_error(
         &mut conn,
     )
     .await
+    .map(|r| match r {
+        Either::Left(redir) => Either::Left(redir),
+        Either::Right(page) => Either::Right(Either::Right(page)),
+    })
 }
 
 // The state was encoded using Base64 to ensure no issue with providers.
@@ -1372,7 +1392,7 @@ async fn oidcsignin_redirect(
     let state = sso::decode_state(&base64_state)?;
     if keyring::is_step_up_state(&state) {
         let code = error.is_none().then_some(code);
-        return Ok(rocket::Either::Right(keyring::step_up_callback(state, code, cookies, conn).await));
+        return Ok(Either::Right(keyring::step_up_callback(state, code, cookies, conn).await));
     }
 
     let Some(mut sso_auth) = SsoAuth::find(&state, conn).await else {
@@ -1403,7 +1423,7 @@ async fn oidcsignin_redirect(
 
     debug!("Redirection to {url}");
 
-    Ok(rocket::Either::Left(Redirect::temporary(String::from(url))))
+    Ok(Either::Left(Redirect::temporary(String::from(url))))
 }
 
 /// The cookie set when the flow started must come back from the same browser.

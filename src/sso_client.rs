@@ -1,11 +1,11 @@
 use std::{borrow::Cow, collections::HashSet, future::Future, pin::Pin, sync::LazyLock, time::Duration};
 
 use openidconnect::{
-    AccessToken, AdditionalClaims, AsyncHttpClient, AuthDisplay, AuthPrompt, AuthType, AuthenticationFlow,
-    AuthorizationCode, AuthorizationRequest, ClientId, ClientSecret, CsrfToken, EmptyExtraTokenFields,
-    EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpClientError, HttpRequest, HttpResponse, IdTokenClaims,
-    IdTokenFields, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RefreshToken, ResponseType, Scope,
-    StandardErrorResponse, StandardTokenResponse, UserInfoClaims,
+    AccessToken, AdditionalClaims, AsyncHttpClient, AuthDisplay, AuthPrompt, AuthType, AuthenticationContextClass,
+    AuthenticationFlow, AuthorizationCode, AuthorizationRequest, ClientId, ClientSecret, CsrfToken,
+    EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpClientError, HttpRequest, HttpResponse,
+    IdTokenClaims, IdTokenFields, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RefreshToken,
+    ResponseType, Scope, StandardErrorResponse, StandardTokenResponse, UserInfoClaims,
     core::{
         CoreAuthDisplay, CoreAuthPrompt, CoreClientAuthMethod, CoreErrorResponseType, CoreGenderClaim,
         CoreIdTokenVerifier, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
@@ -277,6 +277,51 @@ impl Client {
 
         let (auth_url, _, nonce) = auth_req.url();
         Ok((auth_url, SsoAuth::new(state, client_challenge, nonce.secret().clone(), redirect_uri, binding_hash)))
+    }
+
+    /// A step-up authorization: a fresh sign-in (`prompt=login`, `max_age=0`) asking for MFA
+    /// assurance. Only `openid` is requested, so it mints no refresh token.
+    pub async fn step_up_url(state: &str, nonce: String, pkce: PkceCodeChallenge) -> ApiResult<Url> {
+        let client = Self::cached().await?;
+        let base64_state = data_encoding::BASE64.encode(state.as_bytes());
+        let mut req = client
+            .core_client
+            .authorize_url(
+                AuthenticationFlow::<CoreResponseType>::AuthorizationCode,
+                || CsrfToken::new(base64_state),
+                || Nonce::new(nonce),
+            )
+            .add_prompt(CoreAuthPrompt::Login)
+            .set_max_age(Duration::ZERO)
+            .add_auth_context_value(AuthenticationContextClass::new(crate::api::core::step_up::MFA_ACR.to_owned()));
+        if CONFIG.sso_pkce() {
+            req = req.set_pkce_challenge(pkce);
+        }
+        Ok(req.url().0)
+    }
+
+    /// Redeems a step-up code and returns the claims of its verified ID token.
+    pub async fn step_up_claims(
+        &self,
+        code: String,
+        verifier: String,
+        nonce: String,
+    ) -> ApiResult<IdTokenClaims<KyAdditionalClaims, CoreGenderClaim>> {
+        let mut exchange = self.core_client.exchange_code(AuthorizationCode::new(code));
+        if CONFIG.sso_pkce() {
+            exchange = exchange.set_pkce_verifier(PkceCodeVerifier::new(verifier));
+        }
+        let token_response = match exchange.request_async(&self.http_client).await {
+            Ok(r) => r,
+            Err(err) => err!(format!("Failed to contact token endpoint: {err:?}")),
+        };
+        let Some(id_token) = token_response.extra_fields().id_token() else {
+            err!("Token response did not contain an id_token")
+        };
+        match id_token.claims(&self.vw_id_token_verifier(), &Nonce::new(nonce)) {
+            Ok(claims) => Ok(claims.clone()),
+            Err(err) => err!(format!("Could not read id_token claims, {err}")),
+        }
     }
 
     // Check the client's PKCE verifier against the challenge it sent when starting the flow

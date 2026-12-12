@@ -306,3 +306,105 @@ func with(c map[string]any, key string, v any) map[string]any {
 	}
 	return out
 }
+
+const mfaACR = "urn:kysignon:acr:mfa"
+
+// refusedChallenge is the step-up challenge a hosted replica minted when it refused a request.
+func refusedChallenge(t *testing.T, r resp) string {
+	t.Helper()
+	var body struct {
+		KyStepUp struct {
+			Challenge string `json:"challenge"`
+		} `json:"kyStepUp"`
+	}
+	if r.code != 400 || json.Unmarshal(r.body, &body) != nil || body.KyStepUp.Challenge == "" {
+		t.Fatalf("want a 400 step-up refusal, got %d %s", r.code, r.body)
+	}
+	return body.KyStepUp.Challenge
+}
+
+// stepUp confirms a challenge the way the web client does: start it (binding cookie, authorize
+// URL), sign in again at KyIdentity with claims, then land on the vault's oidc-signin in the same
+// browser (without the cookie when keepCookie is false). It returns the callback's outcome.
+func (e *env) stepUp(t *testing.T, base, token, challenge string, claims map[string]any, keepCookie bool) string {
+	t.Helper()
+	req, err := http.NewRequest("POST", base+"/api/accounts/step-up/start", strings.NewReader(`{"challenge":"`+challenge+`"}`))
+	must(t, err)
+	for k, v := range bearer(token) {
+		req.Header.Set(k, v)
+	}
+	res, err := noRedirect.Do(req)
+	must(t, err)
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("step-up start: %d %s", res.StatusCode, body)
+	}
+	var started struct {
+		AuthorizeURL string `json:"authorizeUrl"`
+	}
+	must(t, json.Unmarshal(body, &started))
+	var cookie string
+	for _, c := range res.Cookies() {
+		if !c.Secure || !c.HttpOnly {
+			t.Fatalf("step-up binding cookie %s is not Secure and HttpOnly", c.Name)
+		}
+		cookie = c.Name + "=" + c.Value
+	}
+	if !keepCookie {
+		cookie = ""
+	}
+	toIdP, err := url.Parse(started.AuthorizeURL)
+	must(t, err)
+	q := toIdP.Query()
+	if !strings.HasPrefix(started.AuthorizeURL, issuer+"/authorize?") || q.Get("prompt") != "login" ||
+		q.Get("max_age") != "0" || q.Get("acr_values") != mfaACR || q.Get("nonce") == "" || q.Get("code_challenge") == "" {
+		t.Fatalf("step-up authorize URL lacks a fresh MFA login: %s", started.AuthorizeURL)
+	}
+	if _, set := claims["auth_time"]; !set {
+		claims = with(claims, "auth_time", time.Now().Unix()) // signed in just now, after the start
+	}
+	e.kyid.signIn(claims)
+	get := func(u, cookie string) *http.Response {
+		req, err := http.NewRequest("GET", u, nil)
+		must(t, err)
+		if cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+		res, err := noRedirect.Do(req)
+		must(t, err)
+		return res
+	}
+	res = get(kyidURL+"/authorize?"+toIdP.RawQuery, "")
+	res.Body.Close()
+	back, err := url.Parse(res.Header.Get("Location"))
+	must(t, err)
+	if !strings.HasPrefix(back.String(), domain+"/identity/connect/oidc-signin?") {
+		t.Fatalf("KyIdentity redirected to %s", back)
+	}
+	res = get(base+back.RequestURI(), cookie)
+	page, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	for _, outcome := range []string{"ok", "refused"} {
+		if res.StatusCode == 200 && strings.Contains(string(page), `name="ky-step-up" content="`+outcome+`"`) {
+			return outcome
+		}
+	}
+	t.Fatalf("step-up callback: %d %s", res.StatusCode, page)
+	return ""
+}
+
+// factorClaims are a KyIdentity sign-in with amr and acr; stepUp stamps auth_time when it happens.
+func factorClaims(c map[string]any, acr string, amr ...string) map[string]any {
+	return with(with(c, "acr", acr), "amr", amr)
+}
+
+func with2(h map[string]string, key, v string) map[string]string {
+	out := map[string]string{key: v}
+	for k, x := range h {
+		if k != key {
+			out[k] = x
+		}
+	}
+	return out
+}

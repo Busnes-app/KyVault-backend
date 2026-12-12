@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -793,6 +794,460 @@ func TestLiveHostedJourney(t *testing.T) {
 		call(t, "GET", r1+"/api/tenancy/status", bearer(ta), nil).json(t, &st)
 		if st.TenantID != orgA {
 			t.Fatalf("alice's tenant after restore: %q", st.TenantID)
+		}
+	})
+
+	t.Run("4z permanent delete needs a KyIdentity factor step-up", func(t *testing.T) {
+		tok := signedIn(t, e.ssoSignIn(t, r1, alice.claims(), alice.device())).AccessToken
+		withGrant := func(c string) map[string]string { return with2(bearer(tok), "X-Ky-Step-Up", c) }
+		gone := func(id string) bool { return e.num(t, "SELECT count(*) FROM ciphers WHERE uuid = $1", id) == 0 }
+		good := func() map[string]any { return factorClaims(alice.claims(), mfaACR, "pwd", "otp", "mfa") }
+		one := alice.addItem(t, r1, tok, "hard delete one")
+		two := alice.addItem(t, r1, tok, "hard delete two")
+
+		// Every permanent-delete route refuses without a grant, with a challenge for the client.
+		for _, c := range []struct{ m, p string }{{"DELETE", "/api/ciphers/" + one}, {"POST", "/api/ciphers/" + one + "/delete"}} {
+			refusedChallenge(t, call(t, c.m, r1+c.p, bearer(tok), nil))
+			refusedChallenge(t, call(t, c.m, r1+c.p, bearer(tok), []byte(`{"masterPasswordHash":"x","otp":"123456"}`)))
+		}
+		ids := fmt.Sprintf(`{"ids":["%s","%s"]}`, one, two)
+		for _, c := range []struct{ m, p string }{{"DELETE", "/api/ciphers"}, {"POST", "/api/ciphers/delete"}} {
+			refusedChallenge(t, call(t, c.m, r1+c.p, bearer(tok), []byte(ids)))
+		}
+		// The admin variants stay unmounted in multi-tenant mode.
+		for _, c := range []struct{ m, p string }{{"DELETE", "/api/ciphers/" + one + "/admin"}, {"POST", "/api/ciphers/" + one + "/delete-admin"},
+			{"DELETE", "/api/ciphers/admin"}, {"POST", "/api/ciphers/delete-admin"}} {
+			if r := call(t, c.m, r1+c.p, bearer(tok), []byte(ids)); r.code == 200 {
+				t.Fatalf("%s %s is mounted: %d", c.m, c.p, r.code)
+			}
+		}
+		refusedChallenge(t, call(t, "POST", r1+"/api/ciphers/purge", bearer(tok), []byte(`{"masterPasswordHash":"x"}`)))
+		// An organization's vault takes the same step-up, not the master password.
+		refusedChallenge(t, call(t, "POST", r1+"/api/ciphers/purge?organizationId=0a000000-0000-4000-8000-0000000000a9", bearer(tok), []byte(`{"masterPasswordHash":"x"}`)))
+		if e.num(t, "SELECT count(*) FROM ciphers WHERE uuid = $1", orgItem) != 1 {
+			t.Fatal("a refused organization purge deleted the organization's items")
+		}
+		if r := call(t, "DELETE", r1+"/api/ciphers/"+one, withGrant("made-up"), nil); r.code == 200 || gone(one) {
+			t.Fatalf("made-up grant: %d %s", r.code, r.body)
+		}
+
+		// A password alone, a recovery code, a device assertion, an older session, another
+		// account or a callback in another browser never confirms, and a refusal burns the challenge.
+		for name, c := range map[string]map[string]any{
+			"password only":    factorClaims(alice.claims(), "urn:kysignon:acr:pwd", "pwd"),
+			"recovery code":    factorClaims(alice.claims(), mfaACR, "pwd", "otp", "urn:kysignon:amr:recovery", "mfa"),
+			"device assertion": factorClaims(alice.claims(), mfaACR, "hwk", "user", "mfa"),
+			"older session":    with(good(), "auth_time", time.Now().Unix()-600),
+			"another account":  factorClaims(carol.claims(), mfaACR, "pwd", "otp", "mfa"),
+		} {
+			ch := refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+one, bearer(tok), nil))
+			if got := e.stepUp(t, r2, tok, ch, c, true); got != "refused" {
+				t.Fatalf("%s confirmed a step-up", name)
+			}
+			if r := call(t, "DELETE", r1+"/api/ciphers/"+one, withGrant(ch), nil); r.code == 200 || gone(one) {
+				t.Fatalf("%s: delete with the refused challenge: %d %s", name, r.code, r.body)
+			}
+		}
+		ch := refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+one, bearer(tok), nil))
+		if got := e.stepUp(t, r2, tok, ch, good(), false); got != "refused" {
+			t.Fatal("a callback without the binding cookie confirmed a step-up")
+		}
+
+		// Moving to the trash stays open.
+		if r := call(t, "PUT", r1+"/api/ciphers/"+one+"/delete", bearer(tok), nil); r.code != 200 {
+			t.Fatalf("soft delete: %d %s", r.code, r.body)
+		}
+		if r := call(t, "PUT", r1+"/api/ciphers/delete", bearer(tok), []byte(ids)); r.code != 200 {
+			t.Fatalf("bulk soft delete: %d %s", r.code, r.body)
+		}
+
+		// A fresh factor confirms one action, once, on any replica.
+		ch = refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+one, bearer(tok), nil))
+		if got := e.stepUp(t, r2, tok, ch, good(), true); got != "ok" {
+			t.Fatal("a fresh OTP sign-in did not confirm the step-up")
+		}
+		if r := call(t, "DELETE", r2+"/api/ciphers/"+two, withGrant(ch), nil); r.code == 200 || gone(two) {
+			t.Fatalf("grant spent on another item: %d %s", r.code, r.body)
+		}
+		if r := call(t, "POST", r2+"/api/ciphers/"+one+"/delete", withGrant(ch), nil); r.code != 200 || !gone(one) {
+			t.Fatalf("delete with the grant: %d %s", r.code, r.body)
+		}
+		three := alice.addItem(t, r1, tok, "hard delete three")
+		if r := call(t, "DELETE", r1+"/api/ciphers/"+three, withGrant(ch), nil); r.code == 200 || gone(three) {
+			t.Fatalf("grant spent twice: %d %s", r.code, r.body)
+		}
+
+		// A grant is spent once even when its action fails: the replay is refused as used.
+		ghost := fmt.Sprintf(`{"ids":["%s"]}`, "0b5e0000-0000-4000-8000-00000000dead")
+		ch = refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers", bearer(tok), []byte(ghost)))
+		if e.stepUp(t, r1, tok, ch, good(), true) != "ok" {
+			t.Fatal("ghost step-up")
+		}
+		for i, want := range []string{"doesn't exist", "already used"} {
+			if r := call(t, "DELETE", r1+"/api/ciphers", withGrant(ch), []byte(ghost)); r.code == 200 || !strings.Contains(string(r.body), want) {
+				t.Fatalf("spend %d: want %q, got %d %s", i+1, want, r.code, r.body)
+			}
+		}
+
+		// Bulk: the grant names the exact set.
+		set := fmt.Sprintf(`{"ids":["%s","%s"]}`, three, two)
+		ch = refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers", bearer(tok), []byte(set)))
+		if got := e.stepUp(t, r1, tok, ch, factorClaims(alice.claims(), mfaACR, "urn:kysignon:amr:webauthn", "mfa"), true); got != "ok" {
+			t.Fatal("a passkey sign-in did not confirm the step-up")
+		}
+		if r := call(t, "DELETE", r1+"/api/ciphers", withGrant(ch), []byte(`{"ids":["`+two+`"]}`)); r.code == 200 || gone(two) {
+			t.Fatalf("bulk grant spent on a subset: %d %s", r.code, r.body)
+		}
+		if r := call(t, "POST", r1+"/api/ciphers/delete", withGrant(ch), []byte(fmt.Sprintf(`{"ids":["%s","%s"]}`, two, three))); r.code != 200 || !gone(two) || !gone(three) {
+			t.Fatalf("bulk delete with the grant: %d %s", r.code, r.body)
+		}
+
+		// Attachments: a record whose upload never landed rolls back freely; stored content needs a grant.
+		four := alice.addItem(t, r1, tok, "attachment holder")
+		attach := func() string {
+			r, err := callErrAttach(r1, tok, four, 64)
+			must(t, err)
+			var a struct {
+				AttachmentID string `json:"attachmentId"`
+			}
+			r.json(t, &a)
+			return a.AttachmentID
+		}
+		pending := attach()
+		if r := call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+pending, bearer(tok), nil); r.code != 200 {
+			t.Fatalf("rollback of an unuploaded attachment: %d %s", r.code, r.body)
+		}
+		// An attachment with an upload or cleanup lease cannot be deleted without a grant, even if
+		// the lease lands after the delete's initial storage probe.
+		inFlight := attach()
+		inFlightKey := strings.TrimPrefix(attachmentKey(cellA, orgA, four, inFlight), "attachments/")
+		leaseID := "e2e-upload-lease-" + inFlight
+		tx, err := e.db.Begin(context.Background())
+		must(t, err)
+		var lockedID string
+		must(t, tx.QueryRow(context.Background(), "SELECT id FROM tenants WHERE id = $1 FOR UPDATE", orgA).Scan(&lockedID))
+		_, err = tx.Exec(context.Background(), `INSERT INTO tenant_pending_deletions
+			(id, tenant_id, user_uuid, storage_kind, object_key, attempts, last_error, reserved_bytes, created_at)
+			VALUES ($1, $2, $3, 'attachment', $4, 0, 'upload_in_flight', 0, NOW() AT TIME ZONE 'UTC')`,
+			leaseID, orgA, alice.uuid, inFlightKey)
+		must(t, err)
+		raced := e.commitWhenBlocked(t, tx, func() (resp, error) {
+			return callErr("DELETE", r1+"/api/ciphers/"+four+"/attachment/"+inFlight, bearer(tok), nil)
+		})
+		refusedChallenge(t, raced)
+		if e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", inFlight) != 1 {
+			t.Fatal("delete without grant removed an attachment with an in-flight upload lease")
+		}
+		if e.num(t, "SELECT count(*) FROM tenant_pending_deletions WHERE object_key = $1", inFlightKey) != 1 {
+			t.Fatal("delete without grant queued cleanup while an upload lease was active")
+		}
+		// A pending cleanup lease also refuses no-grant delete.
+		tx2, err := e.db.Begin(context.Background())
+		must(t, err)
+		must(t, tx2.QueryRow(context.Background(), "SELECT id FROM tenants WHERE id = $1 FOR UPDATE", orgA).Scan(&lockedID))
+		_, err = tx2.Exec(context.Background(), "UPDATE tenant_pending_deletions SET last_error = NULL WHERE id = $1", leaseID)
+		must(t, err)
+		racedCleanup := e.commitWhenBlocked(t, tx2, func() (resp, error) {
+			return callErr("POST", r2+"/api/ciphers/"+four+"/attachment/"+inFlight+"/delete", bearer(tok), nil)
+		})
+		refusedChallenge(t, racedCleanup)
+		if e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", inFlight) != 1 {
+			t.Fatal("delete without grant removed an attachment with a pending cleanup lease")
+		}
+		e.exec(t, "DELETE FROM tenant_pending_deletions WHERE id = $1", leaseID)
+		if r := uploadAttachment(t, r1, tok, four, inFlight, 64); r.code != 200 {
+			t.Fatalf("upload after refused delete: %d %s", r.code, r.body)
+		}
+		// Live concurrent HTTP race: upload in flight on r1 vs delete without grant on r2.
+		for i := range 3 {
+			concurrent := attach()
+			cKey := attachmentKey(cellA, orgA, four, concurrent)
+			type callRes struct {
+				r   resp
+				err error
+			}
+			upCh := make(chan callRes, 1)
+			delCh := make(chan callRes, 1)
+			go func() {
+				r, err := callErrUpload(r1, tok, four, concurrent, 64)
+				upCh <- callRes{r, err}
+			}()
+			go func() {
+				r, err := callErr("DELETE", r2+"/api/ciphers/"+four+"/attachment/"+concurrent, bearer(tok), nil)
+				delCh <- callRes{r, err}
+			}()
+			up, del := <-upCh, <-delCh
+			must(t, up.err)
+			must(t, del.err)
+			if del.r.code == 200 {
+				if up.r.code == 200 {
+					t.Fatalf("race %d: both upload and ungranted delete succeeded", i)
+				}
+				if obj, err := s3Do(http.MethodGet, cKey, "", nil); err != nil || obj.code != 404 {
+					t.Fatalf("race %d: ungranted delete won but object exists: err=%v code=%d", i, err, obj.code)
+				}
+			} else {
+				refusedChallenge(t, del.r)
+				if up.r.code != 200 {
+					t.Fatalf("race %d: delete refused (%d) yet upload failed (%d %s)", i, del.r.code, up.r.code, up.r.body)
+				}
+				if e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", concurrent) != 1 {
+					t.Fatalf("race %d: attachment row missing after winning upload", i)
+				}
+				if e.num(t, "SELECT count(*) FROM tenant_pending_deletions WHERE object_key = $1",
+					strings.TrimPrefix(cKey, "attachments/")) != 0 {
+					t.Fatalf("race %d: cleanup queued for winning upload", i)
+				}
+			}
+		}
+		stored := attach()
+		if r := uploadAttachment(t, r1, tok, four, stored, 64); r.code != 200 {
+			t.Fatalf("upload: %d %s", r.code, r.body)
+		}
+		// An upload ticket is single-use: a stolen session cannot replace stored content.
+		objKey := attachmentKey(cellA, orgA, four, stored)
+		before, err := s3Do(http.MethodGet, objKey, "", nil)
+		must(t, err)
+		if r := uploadAttachment(t, r2, tok, four, stored, 32); r.code != 409 {
+			t.Fatalf("overwrite of a stored attachment: want 409, got %d %s", r.code, r.body)
+		}
+		after, err := s3Do(http.MethodGet, objKey, "", nil)
+		must(t, err)
+		if len(before.body) != 64 || !bytes.Equal(before.body, after.body) ||
+			e.num(t, "SELECT file_size FROM attachments WHERE id = $1", stored) != 64 {
+			t.Fatalf("a refused overwrite changed the attachment: %d -> %d bytes", len(before.body), len(after.body))
+		}
+		// Normal cipher updates cannot change an existing attachment's key or file name;
+		// resending identical metadata or omitting attachments2 still succeeds.
+		var storedKey, storedName string
+		must(t, e.db.QueryRow(context.Background(),
+			"SELECT akey, file_name FROM attachments WHERE id = $1", stored).Scan(&storedKey, &storedName))
+		putWithAtt := func(method string, name string, notes string, att2 map[string]any) resp {
+			payload := map[string]any{
+				"type":         2,
+				"name":         encString(alice.userKey, []byte(name)),
+				"notes":        encString(alice.userKey, []byte(notes)),
+				"secureNote":   map[string]int{"type": 0},
+				"encryptedFor": alice.uuid,
+			}
+			if att2 != nil {
+				payload["attachments2"] = att2
+			}
+			body, _ := json.Marshal(payload)
+			return call(t, method, r1+"/api/ciphers/"+four, bearer(tok), body)
+		}
+		checkStoredMeta := func(contextMsg string) {
+			var gotKey, gotName string
+			must(t, e.db.QueryRow(context.Background(),
+				"SELECT akey, file_name FROM attachments WHERE id = $1", stored).Scan(&gotKey, &gotName))
+			if gotKey != storedKey || gotName != storedName {
+				t.Fatalf("%s: attachment metadata changed: key %q->%q name %q->%q",
+					contextMsg, storedKey, gotKey, storedName, gotName)
+			}
+		}
+		if r := putWithAtt("PUT", "poisoned key", "bad", map[string]any{
+			stored: map[string]string{"fileName": storedName, "key": "2.bogus|key|mac"},
+		}); r.code != 400 {
+			t.Fatalf("PUT changing attachment key: want 400, got %d %s", r.code, r.body)
+		}
+		checkStoredMeta("after refused PUT key overwrite")
+		if r := putWithAtt("POST", "poisoned name", "bad", map[string]any{
+			stored: map[string]string{"fileName": "2.bogus|name|mac", "key": storedKey},
+		}); r.code != 400 {
+			t.Fatalf("POST changing attachment fileName: want 400, got %d %s", r.code, r.body)
+		}
+		checkStoredMeta("after refused POST fileName overwrite")
+		// Resending the exact stored metadata succeeds without modifying the attachment row.
+		if r := putWithAtt("PUT", "attachment holder", "unchanged metadata edit", map[string]any{
+			stored: map[string]string{"fileName": storedName, "key": storedKey},
+		}); r.code != 200 {
+			t.Fatalf("normal edit resending identical attachment metadata: %d %s", r.code, r.body)
+		}
+		checkStoredMeta("after identical metadata edit")
+		// Normal edit omitting attachments2 (as the web client does) also succeeds.
+		if r := putWithAtt("PUT", "attachment holder", "omitted attachments2 edit", nil); r.code != 200 {
+			t.Fatalf("normal edit omitting attachments2: %d %s", r.code, r.body)
+		}
+		checkStoredMeta("after omitted attachments2 edit")
+		// Normal updates on a null-key item with attachments cannot introduce an item key.
+		{
+			body, _ := json.Marshal(map[string]any{
+				"type":         2,
+				"name":         encString(alice.userKey, []byte("poisoned item key")),
+				"notes":        encString(alice.userKey, []byte("bad")),
+				"key":          encString(alice.userKey, []byte("injected-item-key")),
+				"secureNote":   map[string]int{"type": 0},
+				"encryptedFor": alice.uuid,
+			})
+			if r := call(t, "PUT", r1+"/api/ciphers/"+four, bearer(tok), body); r.code != 400 {
+				t.Fatalf("PUT adding item key to null-key item with attachment: want 400, got %d %s", r.code, r.body)
+			}
+			if e.num(t, "SELECT count(*) FROM ciphers WHERE uuid = $1 AND key IS NULL", four) != 1 {
+				t.Fatal("refused PUT changed null item key")
+			}
+		}
+		// A hosted cipher with a non-null item key and an uploaded attachment refuses normal
+		// updates that change or omit the item key, whether or not attachments2 is present.
+		{
+			itemKey := encString(alice.userKey, []byte("cipher-item-key-v1"))
+			createBody, _ := json.Marshal(map[string]any{
+				"type":         2,
+				"name":         encString(alice.userKey, []byte("keyed attachment holder")),
+				"key":          itemKey,
+				"secureNote":   map[string]int{"type": 0},
+				"encryptedFor": alice.uuid,
+			})
+			cr := call(t, "POST", r1+"/api/ciphers", bearer(tok), createBody)
+			if cr.code != 200 {
+				t.Fatalf("create keyed cipher: %d %s", cr.code, cr.body)
+			}
+			var created struct {
+				ID string `json:"id"`
+			}
+			cr.json(t, &created)
+			keyed := created.ID
+
+			var kAtt struct {
+				AttachmentID string `json:"attachmentId"`
+			}
+			if r := createAttachment(t, r1, tok, keyed, 64); r.code != 200 {
+				t.Fatalf("create keyed attachment: %d %s", r.code, r.body)
+			} else {
+				r.json(t, &kAtt)
+			}
+			if r := uploadAttachment(t, r1, tok, keyed, kAtt.AttachmentID, 64); r.code != 200 {
+				t.Fatalf("upload keyed attachment: %d %s", r.code, r.body)
+			}
+			var kAttKey, kAttName string
+			must(t, e.db.QueryRow(context.Background(),
+				"SELECT akey, file_name FROM attachments WHERE id = $1", kAtt.AttachmentID).Scan(&kAttKey, &kAttName))
+
+			updateKeyed := func(method string, notes string, key *string, att2 map[string]any) resp {
+				payload := map[string]any{
+					"type":         2,
+					"name":         encString(alice.userKey, []byte("keyed attachment holder")),
+					"notes":        encString(alice.userKey, []byte(notes)),
+					"secureNote":   map[string]int{"type": 0},
+					"encryptedFor": alice.uuid,
+				}
+				if key != nil {
+					payload["key"] = *key
+				}
+				if att2 != nil {
+					payload["attachments2"] = att2
+				}
+				body, _ := json.Marshal(payload)
+				return call(t, method, r1+"/api/ciphers/"+keyed, bearer(tok), body)
+			}
+			assertKeyUnchanged := func(ctx string) {
+				if got := e.str(t, "SELECT key FROM ciphers WHERE uuid = $1", keyed); got != itemKey {
+					t.Fatalf("%s: cipher key changed: want %q, got %q", ctx, itemKey, got)
+				}
+			}
+
+			otherKey := encString(alice.userKey, []byte("cipher-item-key-other"))
+			// Changing item key while omitting attachments2 is refused.
+			if r := updateKeyed("PUT", "changed key", &otherKey, nil); r.code != 400 {
+				t.Fatalf("PUT changing item key (no attachments2): want 400, got %d %s", r.code, r.body)
+			}
+			assertKeyUnchanged("after refused PUT item key change")
+			// Changing item key with identical attachments2 is also refused.
+			if r := updateKeyed("PUT", "changed key with att2", &otherKey, map[string]any{
+				kAtt.AttachmentID: map[string]string{"fileName": kAttName, "key": kAttKey},
+			}); r.code != 400 {
+				t.Fatalf("PUT changing item key (with attachments2): want 400, got %d %s", r.code, r.body)
+			}
+			assertKeyUnchanged("after refused PUT item key change with attachments2")
+			// Omitting/removing item key while omitting attachments2 is refused.
+			if r := updateKeyed("POST", "omitted key", nil, nil); r.code != 400 {
+				t.Fatalf("POST omitting item key: want 400, got %d %s", r.code, r.body)
+			}
+			assertKeyUnchanged("after refused POST item key removal")
+			// Preserving the exact item key (omitting attachments2) succeeds.
+			if r := updateKeyed("PUT", "same key edit", &itemKey, nil); r.code != 200 {
+				t.Fatalf("PUT preserving item key: %d %s", r.code, r.body)
+			}
+			assertKeyUnchanged("after valid edit preserving item key")
+
+			// Clean up keyed item so subtest 5's export sees the expected personal items.
+			kCh := refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+keyed, bearer(tok), nil))
+			if e.stepUp(t, r1, tok, kCh, good(), true) != "ok" {
+				t.Fatal("keyed cleanup step-up")
+			}
+			if r := call(t, "DELETE", r1+"/api/ciphers/"+keyed, withGrant(kCh), nil); r.code != 200 || !gone(keyed) {
+				t.Fatalf("keyed cleanup delete: %d %s", r.code, r.body)
+			}
+		}
+		attGone := func() bool { return e.num(t, "SELECT count(*) FROM attachments WHERE id = $1", stored) == 0 }
+		refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+stored, bearer(tok), nil))
+		ch = refusedChallenge(t, call(t, "POST", r1+"/api/ciphers/"+four+"/attachment/"+stored+"/delete", bearer(tok), nil))
+		if attGone() || e.stepUp(t, r1, tok, ch, good(), true) != "ok" {
+			t.Fatal("attachment step-up")
+		}
+		if r := call(t, "DELETE", r1+"/api/ciphers/"+four+"/attachment/"+stored, withGrant(ch), nil); r.code != 200 || !attGone() {
+			t.Fatalf("attachment delete with the grant: %d %s", r.code, r.body)
+		}
+		// An overwrite keeps the replaced ciphertext: it can be read and put back, and erasure drops it.
+		put := func(name string) resp {
+			body, _ := json.Marshal(map[string]any{"type": 2, "name": encString(alice.userKey, []byte(name)),
+				"secureNote": map[string]int{"type": 0}, "encryptedFor": alice.uuid})
+			return call(t, "PUT", r1+"/api/ciphers/"+four, bearer(tok), body)
+		}
+		revisions := func(who string, token string) []struct{ ID, Name string } {
+			r := call(t, "GET", r1+"/api/ciphers/"+four+"/revisions", bearer(token), nil)
+			if r.code != 200 {
+				t.Fatalf("%s lists revisions: %d %s", who, r.code, r.body)
+			}
+			var l struct {
+				Data []struct{ ID, Name string } `json:"data"`
+			}
+			r.json(t, &l)
+			return l.Data
+		}
+		for _, name := range []string{"overwritten once", "overwritten twice"} {
+			if r := put(name); r.code != 200 {
+				t.Fatalf("overwrite: %d %s", r.code, r.body)
+			}
+		}
+		revs := revisions("alice", tok)
+		if len(revs) != 1 {
+			t.Fatalf("a burst of edits kept %d revisions, want the one from before it", len(revs))
+		}
+		if name, err := decString(alice.userKey, revs[0].Name); err != nil || string(name) != "attachment holder" {
+			t.Fatalf("revision holds %q, %v", name, err)
+		}
+		carolTok := signedIn(t, e.ssoSignIn(t, r1, carol.claims(), carol.device())).AccessToken
+		if r := call(t, "GET", r1+"/api/ciphers/"+four+"/revisions", bearer(carolTok), nil); r.code == 200 {
+			t.Fatalf("another member read the revisions: %s", r.body)
+		}
+		if r := call(t, "POST", r1+"/api/ciphers/"+four+"/revisions/"+revs[0].ID+"/restore", bearer(carolTok), nil); r.code == 200 {
+			t.Fatal("another member restored a revision")
+		}
+		restorePath := r1 + "/api/ciphers/" + four + "/revisions/" + revs[0].ID + "/restore"
+		ch = refusedChallenge(t, call(t, "POST", restorePath, bearer(tok), nil))
+		if e.stepUp(t, r1, tok, ch, good(), true) != "ok" {
+			t.Fatal("restore step-up")
+		}
+		if r := call(t, "POST", restorePath, withGrant(ch), nil); r.code != 200 {
+			t.Fatalf("restore: %d %s", r.code, r.body)
+		}
+		if got := items(t, call(t, "GET", r1+"/api/sync", bearer(tok), nil), alice.userKey)[four]; got != "attachment holder" {
+			t.Fatalf("restored item reads %q", got)
+		}
+		// The ciphertext the restore replaced is kept too, so the restore can be undone.
+		if e.num(t, "SELECT count(*) FROM cipher_revisions WHERE cipher_uuid = $1", four) != 2 {
+			t.Fatal("a restore did not keep what it replaced")
+		}
+		// Leave alice's vault as the export below expects it.
+		ch = refusedChallenge(t, call(t, "DELETE", r1+"/api/ciphers/"+four, bearer(tok), nil))
+		if e.stepUp(t, r1, tok, ch, good(), true) != "ok" {
+			t.Fatal("cleanup step-up")
+		}
+		if r := call(t, "DELETE", r1+"/api/ciphers/"+four, withGrant(ch), nil); r.code != 200 || !gone(four) {
+			t.Fatalf("cleanup delete: %d %s", r.code, r.body)
+		}
+		if e.num(t, "SELECT count(*) FROM cipher_revisions WHERE cipher_uuid = $1", four) != 0 {
+			t.Fatal("deleting the item left its revisions behind")
 		}
 	})
 

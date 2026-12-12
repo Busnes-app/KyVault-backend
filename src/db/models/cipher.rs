@@ -25,7 +25,7 @@ use macros::UuidFromParam;
 
 use super::{
     Archive, Attachment, CollectionCipher, CollectionId, Favorite, FolderCipher, FolderId, Group, Membership,
-    MembershipStatus, MembershipType, OrganizationId, User, UserId,
+    MembershipStatus, MembershipType, OrganizationId, RevisionMode, User, UserId,
 };
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
@@ -486,6 +486,8 @@ impl Cipher {
                 collections,
                 folder_links,
                 collection_links,
+                revisions: RevisionMode::default(),
+                restore_of: None,
             },
             conn,
         )
@@ -512,6 +514,39 @@ impl Cipher {
         collections: &[CollectionId],
         conn: &DbConn,
     ) -> EmptyResult {
+        self.save_inner(attachments, collections, RevisionMode::WhenDue, None, conn).await
+    }
+
+    /// Hosted restore of a revision: the ciphertext it replaces is kept even inside the spacing window.
+    pub async fn save_forcing_revision(&mut self, revision_id: &str, conn: &DbConn) -> EmptyResult {
+        self.save_inner(&[], &[], RevisionMode::Always, Some(revision_id), conn).await
+    }
+
+    /// Hosted share into an organization: older copies are under the user's key, which no longer
+    /// opens the shared item, so they are dropped with the write.
+    pub async fn save_shared(
+        &mut self,
+        attachments: &[Attachment],
+        collections: &[CollectionId],
+        conn: &DbConn,
+    ) -> EmptyResult {
+        self.save_inner(attachments, collections, RevisionMode::DropAll, None, conn).await
+    }
+
+    /// Hosted key rotation: the new ciphertext replaces the old, and revisions under the old key go
+    /// with it, in the same transaction and without needing room for a copy.
+    pub async fn save_rotated(&mut self, attachments: &[Attachment], conn: &DbConn) -> EmptyResult {
+        self.save_inner(attachments, &[], RevisionMode::DropAll, None, conn).await
+    }
+
+    async fn save_inner(
+        &mut self,
+        attachments: &[Attachment],
+        collections: &[CollectionId],
+        revisions: RevisionMode,
+        restore_of: Option<&str>,
+        conn: &DbConn,
+    ) -> EmptyResult {
         self.updated_at = Utc::now().naive_utc();
         let links: Vec<(CipherId, CollectionId)> = collections.iter().map(|c| (self.uuid.clone(), c.clone())).collect();
 
@@ -524,6 +559,8 @@ impl Cipher {
                 std::slice::from_ref(self),
                 attachments,
                 &links,
+                revisions,
+                restore_of,
                 conn,
             )
             .await?;
@@ -554,6 +591,9 @@ impl Cipher {
         CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         Attachment::delete_all_by_cipher(&self.uuid, conn).await?;
         Favorite::delete_all_by_cipher(&self.uuid, conn).await?;
+        if CONFIG.is_multi_tenant() {
+            super::CipherRevision::delete_all_by_cipher(&self.uuid, conn).await?;
+        }
 
         // Hosted: flag the usage drop so even a suspended tenant reports it.
         let tid = self.tenant_id.as_deref().filter(|_| CONFIG.is_multi_tenant());

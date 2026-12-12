@@ -95,6 +95,11 @@ func (e *env) committed(t *testing.T, tenant string) int64 {
 			COALESCE(OCTET_LENGTH(fields), 0) + COALESCE(OCTET_LENGTH(data), 0) +
 			COALESCE(OCTET_LENGTH(password_history), 0) + COALESCE(OCTET_LENGTH(key), 0)
 		), 0) FROM ciphers WHERE tenant_id = $1) +
+		(SELECT COALESCE(SUM(
+			COALESCE(OCTET_LENGTH(name), 0) + COALESCE(OCTET_LENGTH(notes), 0) +
+			COALESCE(OCTET_LENGTH(fields), 0) + COALESCE(OCTET_LENGTH(data), 0) +
+			COALESCE(OCTET_LENGTH(password_history), 0) + COALESCE(OCTET_LENGTH(key), 0)
+		), 0) FROM cipher_revisions WHERE tenant_id = $1) +
 		(SELECT COALESCE(SUM(OCTET_LENGTH(wrapped_user_key) + COALESCE(OCTET_LENGTH(wrapped_private_key), 0)), 0)
 		   FROM tenant_recovery_bundles WHERE tenant_id = $1)`, tenant)
 }

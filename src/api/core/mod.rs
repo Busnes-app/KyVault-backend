@@ -9,6 +9,7 @@ pub(crate) mod keyring;
 pub(in crate::api) mod organizations;
 mod public;
 mod sends;
+pub mod step_up;
 mod tenancy;
 
 pub use accounts::purge_auth_requests;
@@ -48,6 +49,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut organizations::routes());
     routes.append(&mut two_factor::routes());
     routes.append(&mut sends::routes());
+    routes.append(&mut step_up::routes());
     routes.append(&mut public::routes());
     routes.append(&mut tenancy::routes());
     routes.append(&mut keyring::routes());

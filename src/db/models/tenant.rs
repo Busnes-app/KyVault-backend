@@ -8,8 +8,9 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         schema::{
-            attachments, ciphers, ciphers_collections, collections, folders, folders_ciphers, organizations, sends,
-            sso_users, tenant_erased_subjects, tenant_pending_deletions, tenant_recovery_bundles, tenants, users,
+            attachments, cipher_revisions, ciphers, ciphers_collections, collections, folders, folders_ciphers,
+            organizations, sends, sso_users, tenant_erased_subjects, tenant_pending_deletions, tenant_recovery_bundles,
+            tenants, users,
         },
     },
     error::MapResult,
@@ -17,7 +18,8 @@ use crate::{
 };
 
 use super::{
-    Attachment, Cipher, CipherId, Collection, CollectionId, Folder, FolderId, OrganizationId, SsoUser, User, UserId,
+    Attachment, Cipher, CipherId, CipherRevision, Collection, CollectionId, Folder, FolderId, OrganizationId,
+    RevisionMode, SsoUser, User, UserId,
 };
 
 pub const TENANT_STATUS_ACTIVE: &str = "active";
@@ -744,6 +746,35 @@ impl Tenant {
         })
     }
 
+    /// Cancels an upload lease that wrote nothing: returns its reservation and removes only its
+    /// in-flight row. Unlike an abandon it queues no object deletion and keeps the attachment row,
+    /// since the object at that key belongs to an upload that already finished.
+    pub fn cancel_upload_inner(conn: &mut DbConnInner, tid: &str, pending_id: &str) -> QueryResult<()> {
+        conn.transaction(|conn| {
+            if lock_tenant(conn, tid)?.is_none() {
+                return Ok(());
+            }
+            release_pending_reservations(conn, &[pending_id])?;
+            diesel::delete(
+                tenant_pending_deletions::table
+                    .filter(tenant_pending_deletions::tenant_id.eq(tid))
+                    .filter(tenant_pending_deletions::id.eq(pending_id))
+                    .filter(
+                        tenant_pending_deletions::last_error.eq(Some(crate::tenancy::ops::UPLOAD_IN_FLIGHT_MARKER)),
+                    ),
+            )
+            .execute(conn)
+            .map(drop)
+        })
+    }
+
+    pub async fn cancel_upload(tenant_id: &str, pending_id: &str, conn: &DbConn) {
+        let (tid, pid) = (tenant_id.to_owned(), pending_id.to_owned());
+        if let Err(e) = conn.run(move |conn| Self::cancel_upload_inner(conn, &tid, &pid)).await {
+            error!("Failed to cancel upload {pending_id}: {e}");
+        }
+    }
+
     /// Abandons a failed hosted upload; see [`Self::abandon_upload_inner`].
     pub async fn abandon_upload(tenant_id: &str, pending_id: &str, att: &Attachment, v2: bool, conn: &DbConn) {
         let tid = tenant_id.to_owned();
@@ -807,6 +838,80 @@ impl Tenant {
         let key = object_key.to_owned();
         conn.run(move |conn| {
             Self::delete_attachment_queuing_cleanup_inner(conn, &tid, att, &key, Utc::now().timestamp())
+        })
+        .await
+    }
+
+    /// Rolls back an unuploaded hosted attachment without a step-up grant, atomically under the
+    /// tenant lock that uploads take. If any upload or cleanup lease exists for its object key,
+    /// or `has_content` reports (or cannot disprove) a stored object, nothing is changed and
+    /// [`UnuploadedDelete::RequiresStepUp`] is returned.
+    pub fn delete_unuploaded_attachment_inner(
+        conn: &mut DbConnInner,
+        tid: &str,
+        att: &Attachment,
+        has_content: impl FnOnce(&str) -> bool,
+    ) -> Result<UnuploadedDelete, crate::Error> {
+        conn.transaction::<UnuploadedDelete, crate::Error, _>(|conn| {
+            let Some(tenant) = lock_tenant(conn, tid).map_res("Error locking tenant")? else {
+                err_code!("Tenant not found", 403);
+            };
+            let object_key = att.get_file_path_in_cell(Some(&tenant.home_region))?;
+
+            let att_row = || {
+                attachments::table
+                    .filter(attachments::id.eq(&att.id))
+                    .filter(attachments::cipher_uuid.eq(&att.cipher_uuid))
+                    .filter(attachments::tenant_id.eq(tid))
+            };
+            let exists: bool =
+                diesel::select(diesel::dsl::exists(att_row())).get_result(conn).map_res("Error checking attachment")?;
+            if !exists {
+                return Ok(UnuploadedDelete::NotFound);
+            }
+
+            let pending: bool = diesel::select(diesel::dsl::exists(
+                tenant_pending_deletions::table
+                    .filter(tenant_pending_deletions::tenant_id.eq(tid))
+                    .filter(tenant_pending_deletions::storage_kind.eq("attachment"))
+                    .filter(tenant_pending_deletions::object_key.eq(&object_key)),
+            ))
+            .get_result(conn)
+            .map_res("Error checking pending attachment work")?;
+            if pending || has_content(&object_key) {
+                return Ok(UnuploadedDelete::RequiresStepUp);
+            }
+
+            mark_storage_dirty(conn, tid).map_res("Error marking tenant storage")?;
+            diesel::delete(att_row()).execute(conn).map(drop).map_res("Error deleting attachment")?;
+            Ok(UnuploadedDelete::Deleted)
+        })
+    }
+
+    /// Rolls back an unuploaded hosted attachment without a step-up grant under the PostgreSQL
+    /// tenant lock; see [`Self::delete_unuploaded_attachment_inner`].
+    pub async fn delete_unuploaded_attachment(
+        tenant_id: &str,
+        att: &Attachment,
+        conn: &DbConn,
+    ) -> Result<UnuploadedDelete, crate::Error> {
+        let tid = tenant_id.to_owned();
+        let operator = crate::CONFIG.opendal_operator_for_path_type(&crate::config::PathType::Attachments).ok();
+        let handle = tokio::runtime::Handle::current();
+        conn.run(move |conn| {
+            if !is_postgresql(conn) {
+                err_code!("Hosted multi-tenant storage requires PostgreSQL", 503);
+            }
+            Self::delete_unuploaded_attachment_inner(conn, &tid, att, |key| {
+                let Some(ref op) = operator else {
+                    return true;
+                };
+                handle
+                    .block_on(tokio::time::timeout(std::time::Duration::from_secs(5), op.exists(key)))
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(true)
+            })
         })
         .await
     }
@@ -903,6 +1008,39 @@ impl Tenant {
                 err_code!("Tenant not found", 403);
             };
             validate_tenant_growth_tx(&tenant, served_cells, now_ts, max_authority_age_secs)?;
+            if let Some(id) = extras.restore_of {
+                // A key rotation or share deletes revisions under this lock, so one it removed
+                // cannot be written back.
+                let rev: Option<Option<String>> = cipher_revisions::table
+                    .filter(cipher_revisions::id.eq(id))
+                    .filter(cipher_revisions::tenant_id.eq(tid))
+                    .filter(cipher_revisions::cipher_uuid.eq_any(ciphers.iter().map(|c| &c.uuid)))
+                    .select(cipher_revisions::key)
+                    .first(conn)
+                    .optional()
+                    .map_res("Error checking cipher revision")?;
+                let Some(rev_key) = rev else {
+                    err_code!("The revision was removed; reload the item's history", 409);
+                };
+                // Attachment keys are wrapped with the item key they were saved under, so another
+                // key is only restorable on an item without attachments, checked here, not earlier.
+                for cipher in ciphers {
+                    let current: Option<Option<String>> = ciphers::table
+                        .find(&cipher.uuid)
+                        .select(ciphers::key)
+                        .first(conn)
+                        .optional()
+                        .map_res("Error loading existing cipher")?;
+                    let attached: bool = diesel::select(diesel::dsl::exists(
+                        attachments::table.filter(attachments::cipher_uuid.eq(&cipher.uuid)),
+                    ))
+                    .get_result(conn)
+                    .map_res("Error checking attachments")?;
+                    if attached && current.is_some_and(|key| key != rev_key) {
+                        err_code!("This revision used another item key and the item has attachments", 409);
+                    }
+                }
+            }
 
             // Validate tenant ownership of any staged folders/collections before writing anything.
             for folder in extras.folders {
@@ -930,6 +1068,7 @@ impl Tenant {
 
             let mut delta_bytes = 0i64;
             let mut activating = 0i64;
+            let mut revised: Vec<Cipher> = Vec::new();
             for cipher in ciphers {
                 let existing: Option<Cipher> = ciphers::table
                     .find(&cipher.uuid)
@@ -941,11 +1080,37 @@ impl Tenant {
                 {
                     err_code!("Cross-tenant cipher write denied", 403);
                 }
+                if let Some(ref old) = existing
+                    && extras.revisions != RevisionMode::DropAll
+                    && old.key != cipher.key
+                {
+                    let attached: bool = diesel::select(diesel::dsl::exists(
+                        attachments::table.filter(attachments::cipher_uuid.eq(&cipher.uuid)),
+                    ))
+                    .get_result(conn)
+                    .map_res("Error checking attachments")?;
+                    if attached {
+                        err_code!(
+                            "Item key cannot be changed while the item has attachments outside key rotation",
+                            400
+                        );
+                    }
+                }
                 if cipher.deleted_at.is_none() && existing.as_ref().is_none_or(|old| old.deleted_at.is_some()) {
                     activating += 1;
                 }
                 let old_bytes = existing.as_ref().map_or(0, Cipher::storage_bytes);
                 delta_bytes = delta_bytes.saturating_add(cipher.storage_bytes().saturating_sub(old_bytes));
+                // An overwrite keeps the old ciphertext as a revision, which counts as growth.
+                if let Some(old) = existing
+                    && CipherRevision::differs(&old, cipher)
+                    && extras.revisions != RevisionMode::DropAll
+                    && (extras.revisions == RevisionMode::Always
+                        || CipherRevision::due_tx(conn, &old.uuid, now_ts)
+                            .map_res("Error checking cipher revisions")?)
+                {
+                    revised.push(old);
+                }
             }
             if activating > 0 {
                 let max_ciphers = tenant.max_ciphers_quota().unwrap_or(default_max_ciphers);
@@ -971,9 +1136,26 @@ impl Tenant {
                 delta_bytes = delta_bytes.saturating_add(growth);
                 att_exists.push(exists);
             }
-            if delta_bytes > 0 {
+            // A revision is never skipped to fit: the overwrite is refused instead. What pruning
+            // frees counts against it, so an edit of the same size still fits a full pool.
+            let mut revision_net = 0i64;
+            if extras.revisions == RevisionMode::DropAll {
+                // The write deletes its items' revisions, which frees what they held.
+                for cipher in ciphers {
+                    let held =
+                        CipherRevision::held_bytes_tx(conn, &cipher.uuid).map_res("Error checking cipher revisions")?;
+                    revision_net = revision_net.saturating_sub(held);
+                }
+            }
+            for old in &revised {
+                let freed = CipherRevision::pruned_bytes_tx(conn, &old.uuid, now_ts)
+                    .map_res("Error checking cipher revisions")?;
+                revision_net = revision_net.saturating_add(old.storage_bytes().saturating_sub(freed));
+            }
+            let growth = delta_bytes.saturating_add(revision_net);
+            if growth > 0 {
                 let committed = committed_bytes(conn, tid).map_res("Error checking tenant storage")?;
-                if !tenant.can_grow_storage(committed, delta_bytes, now_ts) {
+                if !tenant.can_grow_storage(committed, growth, now_ts) {
                     err_code!("Organization storage quota exceeded or grant expired", 403);
                 }
             }
@@ -995,6 +1177,16 @@ impl Tenant {
                     .map(drop)
                     .map_res("Error saving collection")?;
             }
+            for old in &revised {
+                CipherRevision::keep_tx(conn, old, tid, now_ts)?;
+            }
+            if extras.revisions == RevisionMode::DropAll {
+                let ids: Vec<&CipherId> = ciphers.iter().map(|c| &c.uuid).collect();
+                diesel::delete(cipher_revisions::table.filter(cipher_revisions::cipher_uuid.eq_any(ids)))
+                    .execute(conn)
+                    .map(drop)
+                    .map_res("Error dropping cipher revisions")?;
+            }
             for cipher in ciphers {
                 upsert_cipher_tx(conn, cipher)?;
             }
@@ -1014,6 +1206,8 @@ impl Tenant {
         ciphers: &[Cipher],
         attachments: &[Attachment],
         links: &[(CipherId, CollectionId)],
+        revisions: RevisionMode,
+        restore_of: Option<&str>,
         conn: &DbConn,
     ) -> EmptyResult {
         Self::save_hosted_import(
@@ -1022,6 +1216,8 @@ impl Tenant {
             attachments,
             HostedBatchExtras {
                 collection_links: links,
+                revisions,
+                restore_of,
                 ..Default::default()
             },
             conn,
@@ -1069,6 +1265,9 @@ pub struct HostedBatchExtras<'a> {
     pub collections: &'a [Collection],
     pub folder_links: &'a [(CipherId, FolderId)],
     pub collection_links: &'a [(CipherId, CollectionId)],
+    pub revisions: RevisionMode,
+    /// A restore of this revision: refused unless the revision still exists under the tenant lock.
+    pub restore_of: Option<&'a str>,
 }
 
 pub fn upsert_cipher_tx(conn: &mut DbConnInner, cipher: &Cipher) -> EmptyResult {
@@ -1171,6 +1370,18 @@ fn sum_to_i64(sum: Option<BigDecimal>) -> i64 {
 /// Flags a usage change so `storage_prepare` reports the tenant even if it is not otherwise reporting.
 pub fn mark_storage_dirty(conn: &mut DbConnInner, tid: &str) -> QueryResult<()> {
     diesel::update(tenants::table.find(tid)).set(tenants::storage_dirty.eq(true)).execute(conn).map(drop)
+}
+
+/// Outcome of trying to roll back an unuploaded hosted attachment without a step-up grant.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnuploadedDelete {
+    /// No upload or cleanup lease existed and object storage confirmed no object; row deleted.
+    Deleted,
+    /// An upload or cleanup lease exists, or object storage has (or cannot disprove) an object;
+    /// nothing was changed and the caller must require a step-up grant.
+    RequiresStepUp,
+    /// Attachment row no longer exists for this cipher and tenant.
+    NotFound,
 }
 
 /// What abandoning a failed upload did with its object.
@@ -1405,6 +1616,12 @@ pub fn committed_bytes(conn: &mut DbConnInner, tenant_id: &str) -> QueryResult<i
     let records: i64 =
         ciphers::table.filter(ciphers::tenant_id.eq(tenant_id)).select(sql::<BigInt>(&cipher_sql)).first(conn)?;
 
+    let revision_sql = octet_sum_sql(conn, &["name", "notes", "fields", "data", "password_history", "key"]);
+    let revisions: i64 = cipher_revisions::table
+        .filter(cipher_revisions::tenant_id.eq(tenant_id))
+        .select(sql::<BigInt>(&revision_sql))
+        .first(conn)?;
+
     let bundle_sql = octet_sum_sql(conn, &["wrapped_user_key", "wrapped_private_key"]);
     let bundles: i64 = tenant_recovery_bundles::table
         .filter(tenant_recovery_bundles::tenant_id.eq(tenant_id))
@@ -1428,6 +1645,7 @@ pub fn committed_bytes(conn: &mut DbConnInner, tenant_id: &str) -> QueryResult<i
     Ok(sum_to_i64(att)
         .saturating_add(att_meta.max(0))
         .saturating_add(records.max(0))
+        .saturating_add(revisions.max(0))
         .saturating_add(bundles.max(0))
         .saturating_add(send_bytes))
 }

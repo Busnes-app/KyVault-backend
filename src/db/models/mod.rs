@@ -34,6 +34,7 @@ mod archive;
 mod attachment;
 mod auth_request;
 mod cipher;
+mod cipher_revision;
 mod collection;
 mod device;
 mod emergency_access;
@@ -58,6 +59,9 @@ pub use self::attachment::MAX_METADATA_LEN;
 pub use self::attachment::{Attachment, AttachmentId};
 pub use self::auth_request::{AuthRequest, AuthRequestId};
 pub use self::cipher::{Cipher, CipherId, RepromptType};
+pub use self::cipher_revision::{CipherRevision, RevisionMode};
+#[cfg(all(test, sqlite))]
+pub use self::cipher_revision::{REVISION_MAX_AGE_SECS, REVISION_MIN_GAP_SECS, REVISIONS_KEPT};
 pub use self::collection::{Collection, CollectionCipher, CollectionId, CollectionUser};
 pub use self::device::{
     Device, DeviceId, DeviceType, DeviceWithAuthRequest, PushId, Tombstones, delete_devices_with_tombstones,
@@ -83,8 +87,8 @@ pub use self::sso_auth::{OIDCAuthenticatedUser, OIDCCodeResponseError, SsoAuth};
 pub use self::tenant::{Abandoned, USAGE_SCANS};
 pub use self::tenant::{
     HostedBatchExtras, SignInUpdate, TENANT_STATUS_ACTIVE, Tenant, TenantErasedSubject, TenantPendingDeletion,
-    TenantRecoveryBundle, V2UploadLease, committed_bytes, link_collections_tx, lock_subject, lock_tenant,
-    mark_storage_dirty, release_pending_reservations, update_signed_in_user_tx, upsert_cipher_tx,
+    TenantRecoveryBundle, UnuploadedDelete, V2UploadLease, committed_bytes, link_collections_tx, lock_subject,
+    lock_tenant, mark_storage_dirty, release_pending_reservations, update_signed_in_user_tx, upsert_cipher_tx,
 };
 pub use self::two_factor::{TwoFactor, TwoFactorType};
 pub use self::two_factor_duo_context::TwoFactorDuoContext;
