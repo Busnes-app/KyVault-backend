@@ -4579,6 +4579,7 @@ mod tombstone_tests {
             tid: Some(tid.to_owned()),
             export_only: None,
             abs_exp: Some(now + 86_400),
+            sid: Some(format!("sid-{device}")),
         }
     }
 
@@ -4757,7 +4758,7 @@ mod tombstone_tests {
             let now_ts = chrono::Utc::now().timestamp();
             let now_dt = naive(now_ts);
             let cells = vec![CELL.to_owned()];
-            let mk = |exp: i64, abs_exp: Option<i64>, sub: AuthMethod| RefreshJwtClaims {
+            let mk = |exp: i64, abs_exp: Option<i64>, sid: Option<&str>, sub: AuthMethod| RefreshJwtClaims {
                 nbf: now_ts,
                 exp,
                 iss: VAULT_ISS.to_owned(),
@@ -4767,6 +4768,7 @@ mod tombstone_tests {
                 tid: Some(tid.clone()),
                 export_only: None,
                 abs_exp,
+                sid: sid.map(str::to_owned),
             };
 
             let run = |c: &mut DbConnInner, cl: &RefreshJwtClaims, hosted: bool| -> Result<(), Value> {
@@ -4784,13 +4786,15 @@ mod tombstone_tests {
 
             // Missing abs_exp, abs_exp at boundary, idle exp at boundary (inside JWT 60s leeway),
             // and non-SSO sub are all refused in hosted mode without touching devices.updated_at.
-            let valid = mk(now_ts + 3600, Some(now_ts + 86_400), AuthMethod::Sso);
-            let missing_abs = mk(now_ts + 3600, None, AuthMethod::Sso);
-            let abs_expired = mk(now_ts + 3600, Some(now_ts), AuthMethod::Sso);
-            let idle_expired = mk(now_ts, Some(now_ts + 86_400), AuthMethod::Sso);
-            let non_sso = mk(now_ts + 3600, Some(now_ts + 86_400), AuthMethod::Password);
+            let valid = mk(now_ts + 3600, Some(now_ts + 86_400), Some("sid-1"), AuthMethod::Sso);
+            let missing_abs = mk(now_ts + 3600, None, Some("sid-1"), AuthMethod::Sso);
+            let missing_sid = mk(now_ts + 3600, Some(now_ts + 86_400), None, AuthMethod::Sso);
+            let abs_expired = mk(now_ts + 3600, Some(now_ts), Some("sid-1"), AuthMethod::Sso);
+            let idle_expired = mk(now_ts, Some(now_ts + 86_400), Some("sid-1"), AuthMethod::Sso);
+            let non_sso = mk(now_ts + 3600, Some(now_ts + 86_400), Some("sid-1"), AuthMethod::Password);
             for (label, cl) in [
                 ("missing abs_exp", &missing_abs),
+                ("missing sid", &missing_sid),
                 ("abs_exp boundary", &abs_expired),
                 ("idle exp boundary", &idle_expired),
                 ("non-SSO sub", &non_sso),
@@ -4807,13 +4811,15 @@ mod tombstone_tests {
 
             // Valid hosted SSO refresh with live idle & abs_exp succeeds and updates the device.
             assert_eq!(run(c, &valid, true), Ok(()), "valid hosted refresh succeeds");
-            // Single-tenant stays byte-identical: abs_exp: None is accepted.
+            // Single-tenant stays byte-identical: abs_exp: None and sid: None are accepted.
             assert_eq!(run(c, &missing_abs, false), Ok(()), "single-tenant accepts abs_exp: None");
+            assert_eq!(run(c, &missing_sid, false), Ok(()), "single-tenant accepts sid: None");
 
             // After removing the device with a tombstone, a token past ceiling stays plain
             // invalid_grant while a live-window token still reports V5 device_revoked.
             c.transaction(|c| delete_devices_with_tombstones(c, &[uid.clone()], Tombstones::KeepUser, now_dt)).unwrap();
             assert_eq!(run(c, &missing_abs, true), plain, "tombstoned without abs_exp fails closed");
+            assert_eq!(run(c, &missing_sid, true), plain, "tombstoned without sid fails closed");
             assert_eq!(run(c, &abs_expired, true), plain, "tombstoned past abs_exp fails closed");
             assert_eq!(run(c, &valid, true), revoked(), "tombstoned within window keeps V5 device_revoked");
         }

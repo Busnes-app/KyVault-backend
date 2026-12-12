@@ -402,6 +402,9 @@ pub fn validate_hosted_refresh_claims(refresh_claims: &auth::RefreshJwtClaims, n
     if refresh_claims.export_only.unwrap_or(false) {
         err_code!("Export-only sessions cannot refresh ordinary vault tokens", 403);
     }
+    if refresh_claims.sid.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        err_silent!("Refresh token missing session identifier");
+    }
     let Some(abs_exp) = refresh_claims.abs_exp else {
         err_silent!("Refresh token missing absolute expiry");
     };
@@ -510,6 +513,7 @@ struct SsoTokenInput {
     multi_tenant: bool,
     export_only: bool,
     hosted_policy: Option<HostedSessionPolicy>,
+    session_id: Option<String>,
 }
 
 fn build_sso_auth_tokens(device: &Device, user: &User, input: SsoTokenInput) -> ApiResult<AuthTokens> {
@@ -523,7 +527,17 @@ fn build_sso_auth_tokens(device: &Device, user: &User, input: SsoTokenInput) -> 
         multi_tenant,
         export_only,
         hosted_policy,
+        session_id,
     } = input;
+
+    let session_id = if multi_tenant {
+        let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) else {
+            err!("Hosted session missing session identifier");
+        };
+        Some(sid)
+    } else {
+        None
+    };
 
     let refresh_token = if multi_tenant && export_only {
         None
@@ -557,6 +571,7 @@ fn build_sso_auth_tokens(device: &Device, user: &User, input: SsoTokenInput) -> 
         if multi_tenant && export_only {
             access_claims.export_only = Some(true);
         }
+        access_claims.sid.clone_from(&session_id);
         let refresh_claims = auth::RefreshJwtClaims {
             nbf: access_claims.nbf,
             exp: access_claims.exp,
@@ -567,6 +582,7 @@ fn build_sso_auth_tokens(device: &Device, user: &User, input: SsoTokenInput) -> 
             tid: access_claims.tid.clone(),
             export_only: access_claims.export_only,
             abs_exp,
+            sid: session_id,
         };
         return Ok(AuthTokens {
             refresh_claims,
@@ -580,6 +596,7 @@ fn build_sso_auth_tokens(device: &Device, user: &User, input: SsoTokenInput) -> 
     if multi_tenant && export_only {
         access_claims.export_only = Some(true);
     }
+    access_claims.sid.clone_from(&session_id);
 
     let refresh_claims = auth::RefreshJwtClaims {
         nbf: rt_nbf,
@@ -591,6 +608,7 @@ fn build_sso_auth_tokens(device: &Device, user: &User, input: SsoTokenInput) -> 
         tid: access_claims.tid.clone(),
         export_only: access_claims.export_only,
         abs_exp: rt_abs_exp,
+        sid: session_id,
     };
 
     Ok(AuthTokens {
@@ -628,6 +646,7 @@ pub async fn redeem(
     let now = Utc::now();
     let (access_nbf, access_exp) = decode_access_window(&auth_user.access_token, auth_user.expires_in, now)?;
     let hosted_policy = (multi_tenant && !auth_user.export_only).then(|| HostedSessionPolicy::new(now));
+    let session_id = multi_tenant.then(crate::util::get_uuid);
     let refresh_token = auth_user.refresh_token.map(|rt| {
         let claims = decode_token_claims("refresh_token", &rt).ok();
         (rt, claims)
@@ -646,12 +665,14 @@ pub async fn redeem(
             multi_tenant,
             export_only: auth_user.export_only,
             hosted_policy,
+            session_id,
         },
     )
 }
 
 // We always return a refresh_token (with no refresh_token some secrets are not displayed in the web front).
 // If there is no SSO refresh_token, we keep the access_token to be able to call user_info to check for validity
+#[allow(clippy::too_many_arguments)]
 fn create_auth_tokens_with_policy(
     device: &Device,
     user: &User,
@@ -660,6 +681,7 @@ fn create_auth_tokens_with_policy(
     access_token: String,
     expires_in: Option<Duration>,
     hosted_policy: Option<HostedSessionPolicy>,
+    session_id: Option<String>,
 ) -> ApiResult<AuthTokens> {
     let multi_tenant = CONFIG.is_multi_tenant();
     if !multi_tenant && CONFIG.sso_auth_only_not_session() {
@@ -686,6 +708,7 @@ fn create_auth_tokens_with_policy(
             multi_tenant,
             export_only: false,
             hosted_policy,
+            session_id,
         },
     )
 }
@@ -717,6 +740,7 @@ pub async fn exchange_refresh_token(
         None
     };
 
+    let session_id = multi_tenant.then_some(refresh_claims.sid).flatten();
     let exp = refresh_claims.exp;
     match refresh_claims.token {
         Some(TokenWrapper::Refresh(refresh_token)) => {
@@ -732,6 +756,7 @@ pub async fn exchange_refresh_token(
                 access_token,
                 expires_in,
                 hosted_policy,
+                session_id,
             )
         }
         Some(TokenWrapper::Access(access_token)) => {
@@ -761,6 +786,7 @@ pub async fn exchange_refresh_token(
                     multi_tenant,
                     export_only: false,
                     hosted_policy,
+                    session_id,
                 },
             )
         }
@@ -825,6 +851,7 @@ mod tests {
                 multi_tenant: true,
                 export_only: false,
                 hosted_policy: Some(policy),
+                session_id: Some("sid-web-1".to_owned()),
             },
         )
         .unwrap();
@@ -832,6 +859,8 @@ mod tests {
         assert_eq!(initial.access_claims.exp, (t0 + *HOSTED_ACCESS_MAX_VALIDITY).timestamp());
         assert_eq!(initial.refresh_claims.exp, (t0 + *HOSTED_REFRESH_IDLE).timestamp());
         assert_eq!(initial.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
+        assert_eq!(initial.access_claims.sid.as_deref(), Some("sid-web-1"));
+        assert_eq!(initial.refresh_claims.sid.as_deref(), Some("sid-web-1"));
         assert!(matches!(initial.refresh_claims.token, Some(TokenWrapper::Refresh(ref s)) if s == "rt-opaque-1"));
 
         // Idle expiry exact boundary: valid 1 s before 8 h, refused at exactly 8 h.
@@ -857,11 +886,14 @@ mod tests {
                 hosted_policy: Some(HostedSessionPolicy {
                     abs_exp: abs,
                 }),
+                session_id: initial.refresh_claims.sid.clone(),
             },
         )
         .unwrap();
         assert_eq!(after_t5.refresh_claims.exp, (t5 + *HOSTED_REFRESH_IDLE).timestamp());
         assert_eq!(after_t5.refresh_claims.abs_exp, Some((t0 + *HOSTED_REFRESH_ABSOLUTE).timestamp()));
+        assert_eq!(after_t5.access_claims.sid.as_deref(), Some("sid-web-1"));
+        assert_eq!(after_t5.refresh_claims.sid.as_deref(), Some("sid-web-1"));
 
         // Active refresh at t = 12 h slides idle to t = 20 h, then refresh at t = 19 h clamps to abs_exp (24 h).
         let t12 = t(12 * 3600);
@@ -881,6 +913,7 @@ mod tests {
                 hosted_policy: Some(HostedSessionPolicy {
                     abs_exp: abs_at_12,
                 }),
+                session_id: after_t5.refresh_claims.sid.clone(),
             },
         )
         .unwrap();
@@ -903,6 +936,7 @@ mod tests {
                 hosted_policy: Some(HostedSessionPolicy {
                     abs_exp: abs_at_19,
                 }),
+                session_id: after_t12.refresh_claims.sid.clone(),
             },
         )
         .unwrap();
@@ -926,6 +960,7 @@ mod tests {
                 hosted_policy: Some(HostedSessionPolicy {
                     abs_exp: abs_at_19,
                 }),
+                session_id: after_t19.refresh_claims.sid.clone(),
             },
         )
         .unwrap();
@@ -963,6 +998,7 @@ mod tests {
                     multi_tenant: true,
                     export_only: false,
                     hosted_policy: Some(HostedSessionPolicy::new(t0)),
+                    session_id: Some("sid-unattested".to_owned()),
                 },
             )
             .unwrap();
@@ -1016,6 +1052,7 @@ mod tests {
                 multi_tenant: true,
                 export_only: false,
                 hosted_policy: Some(HostedSessionPolicy::new(t0)),
+                session_id: Some("sid-clamp".to_owned()),
             },
         )
         .unwrap();
@@ -1044,6 +1081,7 @@ mod tests {
                 multi_tenant: true,
                 export_only: false,
                 hosted_policy: Some(HostedSessionPolicy::new(t0)),
+                session_id: Some("sid-clamp".to_owned()),
             },
         )
         .unwrap();
@@ -1072,12 +1110,15 @@ mod tests {
                 multi_tenant: true,
                 export_only: true,
                 hosted_policy: None,
+                session_id: Some("sid-export".to_owned()),
             },
         )
         .unwrap();
 
         assert_eq!(export.access_claims.export_only, Some(true));
         assert_eq!(export.refresh_claims.export_only, Some(true));
+        assert_eq!(export.access_claims.sid.as_deref(), Some("sid-export"));
+        assert_eq!(export.refresh_claims.sid.as_deref(), Some("sid-export"));
         // Capped to <= 15 min (strictly <= 1 h export-only ceiling).
         assert_eq!(export.access_claims.exp, (t0 + *HOSTED_ACCESS_MAX_VALIDITY).timestamp());
         assert!(matches!(export.refresh_claims.token, Some(TokenWrapper::Access(_))));
@@ -1102,6 +1143,7 @@ mod tests {
                 multi_tenant: true,
                 export_only: false,
                 hosted_policy: Some(HostedSessionPolicy::new(t0)),
+                session_id: Some("sid-clamp".to_owned()),
             },
         )
         .unwrap()
@@ -1111,6 +1153,10 @@ mod tests {
         assert!(validate_hosted_refresh_claims(&claims, t0.timestamp()).is_err());
 
         claims.abs_exp = Some((t0 + TimeDelta::try_hours(24).unwrap()).timestamp());
+        claims.sid = None;
+        assert!(validate_hosted_refresh_claims(&claims, t0.timestamp()).is_err());
+
+        claims.sid = Some("sid-clamp".to_owned());
         claims.sub = AuthMethod::Password;
         assert!(validate_hosted_refresh_claims(&claims, t0.timestamp()).is_err());
     }
@@ -1144,6 +1190,7 @@ mod tests {
                 multi_tenant: false,
                 export_only: false,
                 hosted_policy: None,
+                session_id: None,
             },
         )
         .unwrap();
@@ -1151,5 +1198,7 @@ mod tests {
         assert_eq!(tokens.access_claims.exp, (t0 + TimeDelta::try_hours(2).unwrap()).timestamp());
         assert_eq!(tokens.refresh_claims.exp, (t0 + *DEFAULT_REFRESH_VALIDITY).timestamp());
         assert_eq!(tokens.refresh_claims.abs_exp, None);
+        assert_eq!(tokens.access_claims.sid, None);
+        assert_eq!(tokens.refresh_claims.sid, None);
     }
 }

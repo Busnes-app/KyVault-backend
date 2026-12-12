@@ -1,7 +1,7 @@
 //! Hosted Vault keyring unlock (KyIdentity #420, "Krotri Vault: Unlock with the Suite Keyring").
 //!
 //! The server stores the user key wrapped under the Vault keyring subkey (`keyring/1`, 97 bytes)
-//! and three short-lived single-use records per device: the sign-in binding, the first-key
+//! and three short-lived single-use records per login session: the sign-in binding, the first-key
 //! allowance and the step-up proof. It never receives the subkey, a KEK, the seed or the `#kh=`
 //! fragment. A binding carries a spent code and nonce: never log one.
 
@@ -126,8 +126,11 @@ fn valid_envelope(envelope: &str, version: i32) -> bool {
             .is_ok_and(|e| e.len() == ENVELOPE_LEN && e[0] == 1 && e[1..5] == version.to_be_bytes())
 }
 
-fn ids(headers: &Headers) -> (String, String) {
-    (headers.device.uuid.to_string(), headers.user.uuid.to_string())
+fn ids(headers: &Headers, missing_status: u16) -> Result<(String, String, String), Error> {
+    let Some(sid) = headers.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+        err_code!("Token missing session identifier", missing_status)
+    };
+    Ok((headers.device.uuid.to_string(), headers.user.uuid.to_string(), sid.to_owned()))
 }
 
 fn now() -> NaiveDateTime {
@@ -262,31 +265,38 @@ fn binding_with(
 }
 
 impl PendingBinding {
-    pub async fn save(self, device: &Device, conn: &DbConn) -> EmptyResult {
-        let (d, u, n) = (device.uuid.to_string(), device.user_uuid.to_string(), now());
-        conn.run(move |c| record_binding_tx(c, &d, &u, &self.binding, self.delivered, n)).await
+    pub async fn save(self, device: &Device, session_id: &str, conn: &DbConn) -> EmptyResult {
+        let (dev, user, sid, ts) =
+            (device.uuid.to_string(), device.user_uuid.to_string(), session_id.to_owned(), now());
+        conn.run(move |c| record_binding_tx(c, &dev, &user, &sid, &self.binding, self.delivered, ts)).await
     }
 }
 
-/// Replaces the device's binding with a new one that can be claimed for 60 s.
+/// Replaces the device's binding with a new one that can be claimed for 60 s by the same login session.
 fn record_binding_tx(
     conn: &mut DbConnInner,
     device: &str,
     user: &str,
+    session_id: &str,
     binding: &str,
     delivered: bool,
     now: NaiveDateTime,
 ) -> EmptyResult {
+    if session_id.trim().is_empty() {
+        err_code!("Session identifier missing", 400)
+    }
     let expires = now + TimeDelta::seconds(BINDING_SECS);
     let values = (
         sso_keyring_bindings::device_uuid.eq(device),
         sso_keyring_bindings::user_uuid.eq(user),
+        sso_keyring_bindings::session_id.eq(session_id),
         sso_keyring_bindings::binding.eq(binding),
         sso_keyring_bindings::delivered.eq(delivered),
         sso_keyring_bindings::expires_at.eq(expires),
     );
     let update = (
         sso_keyring_bindings::user_uuid.eq(user),
+        sso_keyring_bindings::session_id.eq(session_id),
         sso_keyring_bindings::binding.eq(binding),
         sso_keyring_bindings::delivered.eq(delivered),
         sso_keyring_bindings::expires_at.eq(expires),
@@ -317,18 +327,27 @@ fn record_binding_tx(
     .map_res("Error recording keyring binding")
 }
 
-/// Claims the device's binding once: the row goes in this transaction whatever happens. A
-/// delivered, ordinary claim on an uninitialised account grants the 60 s first-key allowance.
-/// Returns `(binding, delivered, allowance)`.
+/// Claims the login session's binding once: the row goes in this transaction only when the
+/// initiating session matches. A delivered, ordinary claim on an uninitialised account grants
+/// the 60 s first-key allowance bound to the same session. Returns `(binding, delivered, allowance)`.
 fn claim_binding_tx(
     conn: &mut DbConnInner,
     device: &str,
     user: &str,
+    session_id: &str,
     export_only: bool,
     now: NaiveDateTime,
 ) -> QueryResult<Option<(String, bool, bool)>> {
+    if session_id.trim().is_empty() {
+        return Ok(None);
+    }
     conn.transaction(|c| {
-        let mine = || sso_keyring_bindings::table.find(device).filter(sso_keyring_bindings::user_uuid.eq(user));
+        let mine = || {
+            sso_keyring_bindings::table
+                .find(device)
+                .filter(sso_keyring_bindings::user_uuid.eq(user))
+                .filter(sso_keyring_bindings::session_id.eq(session_id))
+        };
         let row: Option<(String, bool, NaiveDateTime)> = mine()
             .select((sso_keyring_bindings::binding, sso_keyring_bindings::delivered, sso_keyring_bindings::expires_at))
             .first(c)
@@ -345,9 +364,14 @@ fn claim_binding_tx(
             let values = (
                 sso_key_setup::device_uuid.eq(device),
                 sso_key_setup::user_uuid.eq(user),
+                sso_key_setup::session_id.eq(session_id),
                 sso_key_setup::expires_at.eq(expires),
             );
-            let update = (sso_key_setup::user_uuid.eq(user), sso_key_setup::expires_at.eq(expires));
+            let update = (
+                sso_key_setup::user_uuid.eq(user),
+                sso_key_setup::session_id.eq(session_id),
+                sso_key_setup::expires_at.eq(expires),
+            );
             match c {
                 #[cfg(mysql)]
                 DbConnInner::Mysql(c) => diesel::insert_into(sso_key_setup::table)
@@ -378,10 +402,10 @@ fn claim_binding_tx(
 
 #[post("/tenancy/keyring/binding")]
 async fn claim_binding(headers: BindingHeaders, conn: DbConn) -> JsonResult {
-    let (d, u) = ids(&headers.headers);
-    let (export_only, n) = (headers.export_only, now());
+    let (device, user, sid) = ids(&headers.headers, 403)?;
+    let (export_only, ts) = (headers.export_only, now());
     let claimed: Option<(String, bool, bool)> = conn
-        .run(move |c| claim_binding_tx(c, &d, &u, export_only, n))
+        .run(move |c| claim_binding_tx(c, &device, &user, &sid, export_only, ts))
         .await
         .map_res("Error claiming keyring binding")?;
     let Some((binding, delivered, allowance)) = claimed else {
@@ -414,13 +438,24 @@ enum Proof {
     StepUp,
 }
 
-/// Spends the device's live allowance (when `proof` allows one), else its verified step-up.
-fn consume_proof(c: &mut DbConnInner, device: &str, user: &str, proof: Proof, now: NaiveDateTime) -> QueryResult<bool> {
+/// Spends the login session's live allowance (when `proof` allows one), else its verified step-up.
+fn consume_proof(
+    c: &mut DbConnInner,
+    device: &str,
+    user: &str,
+    session_id: &str,
+    proof: Proof,
+    now: NaiveDateTime,
+) -> QueryResult<bool> {
+    if session_id.trim().is_empty() {
+        return Ok(false);
+    }
     if proof == Proof::AllowanceOrStepUp
         && diesel::delete(
             sso_key_setup::table
                 .find(device)
                 .filter(sso_key_setup::user_uuid.eq(user))
+                .filter(sso_key_setup::session_id.eq(session_id))
                 .filter(sso_key_setup::expires_at.gt(now)),
         )
         .execute(c)?
@@ -432,6 +467,7 @@ fn consume_proof(c: &mut DbConnInner, device: &str, user: &str, proof: Proof, no
         sso_stepup::table
             .find(device)
             .filter(sso_stepup::user_uuid.eq(user))
+            .filter(sso_stepup::session_id.eq(session_id))
             .filter(sso_stepup::verified.eq(true))
             .filter(sso_stepup::expires_at.gt(now)),
     )
@@ -455,11 +491,12 @@ fn initialize_hosted_account(
     conn: &mut DbConnInner,
     device: &str,
     user: &str,
+    session_id: &str,
     keys: &InitializeData,
     now: NaiveDateTime,
 ) -> EmptyResult {
     write_tx(conn, |c| {
-        if !consume_proof(c, device, user, Proof::AllowanceOrStepUp, now)? {
+        if !consume_proof(c, device, user, session_id, Proof::AllowanceOrStepUp, now)? {
             err_code!(STEP_UP_REQUIRED, 400)
         }
         let set = diesel::update(
@@ -495,8 +532,9 @@ async fn initialize(_hosted: Hosted, data: Json<InitializeData>, headers: Header
     {
         err_code!("Invalid keys", 400)
     }
-    let (d, u, n) = (headers.device.uuid.to_string(), headers.user.uuid.to_string(), now());
-    conn.run(move |c| initialize_hosted_account(c, &d, &u, &keys, n)).await?;
+    let (device, user, sid) = ids(&headers, 401)?;
+    let ts = now();
+    conn.run(move |c| initialize_hosted_account(c, &device, &user, &sid, &keys, ts)).await?;
     Ok(Json(json!({})))
 }
 
@@ -625,10 +663,16 @@ struct MasterPasswordData {
 }
 
 /// Adds the optional master password to a keyring-only account, insert-only, after a step-up.
-fn set_master_password_tx(conn: &mut DbConnInner, device: &str, user: &User, now: NaiveDateTime) -> EmptyResult {
+fn set_master_password_tx(
+    conn: &mut DbConnInner,
+    device: &str,
+    session_id: &str,
+    user: &User,
+    now: NaiveDateTime,
+) -> EmptyResult {
     let uid = user.uuid.to_string();
     write_tx(conn, |c| {
-        if !consume_proof(c, device, &uid, Proof::StepUp, now)? {
+        if !consume_proof(c, device, &uid, session_id, Proof::StepUp, now)? {
             err_code!(STEP_UP_REQUIRED, 400)
         }
         let set = diesel::update(
@@ -659,6 +703,7 @@ async fn set_master_password(
     headers: Headers,
     conn: DbConn,
 ) -> JsonResult {
+    let (device, _, sid) = ids(&headers, 401)?;
     let data = data.into_inner();
     let mut user = headers.user;
     if !user.password_hash.is_empty() || !user.akey.is_empty() || user.keyring_wrap(&conn).await.is_none() {
@@ -673,25 +718,31 @@ async fn set_master_password(
     user.password_hint = hint;
     // In memory only: no stamp reset, so the write below is the only one.
     user.set_password(&data.master_password_hash, Some(data.key), false, None, &conn).await?;
-    let (d, n) = (headers.device.uuid.to_string(), now());
-    conn.run(move |c| set_master_password_tx(c, &d, &user, n)).await?;
+    let ts = now();
+    conn.run(move |c| set_master_password_tx(c, &device, &sid, &user, ts)).await?;
     Ok(Json(json!({})))
 }
 
-// ---- Step-up (§3.1): a fresh KyIdentity password sign-in, recorded once against the device ----
+// ---- Step-up (§3.1): a fresh KyIdentity password sign-in, recorded once against the login session ----
 
+#[allow(clippy::too_many_arguments)]
 fn start_step_up_tx(
     conn: &mut DbConnInner,
     device: &str,
     user: &str,
+    session_id: &str,
     state: &str,
     verifier: &str,
     now: NaiveDateTime,
 ) -> EmptyResult {
+    if session_id.trim().is_empty() {
+        err_code!("Session identifier missing", 400)
+    }
     let expires = now + TimeDelta::seconds(STEP_UP_SECS);
     let values = (
         sso_stepup::device_uuid.eq(device),
         sso_stepup::user_uuid.eq(user),
+        sso_stepup::session_id.eq(session_id),
         sso_stepup::state.eq(state),
         sso_stepup::verifier.eq(verifier),
         sso_stepup::verified.eq(false),
@@ -700,6 +751,7 @@ fn start_step_up_tx(
     );
     let update = (
         sso_stepup::user_uuid.eq(user),
+        sso_stepup::session_id.eq(session_id),
         sso_stepup::state.eq(state),
         sso_stepup::verifier.eq(verifier),
         sso_stepup::verified.eq(false),
@@ -741,6 +793,7 @@ async fn step_up_start(
     secure: Secure,
     conn: DbConn,
 ) -> JsonResult {
+    let (device, user, sid) = ids(&headers, 401)?;
     let random = || data_encoding::BASE64URL_NOPAD.encode(&crypto::get_random_bytes::<32>());
     let verifier = random();
     let challenge = PkceCodeChallenge::from_code_verifier_sha256(&PkceCodeVerifier::new(verifier.clone()));
@@ -758,8 +811,8 @@ async fn step_up_start(
         .append_pair("max_age", "0")
         .append_pair("acr_values", ACR_PASSWORD);
     sso_auth.save(&conn).await?;
-    let (d, u, n) = (headers.device.uuid.to_string(), headers.user.uuid.to_string(), now());
-    conn.run(move |c| start_step_up_tx(c, &d, &u, &state, &verifier, n)).await?;
+    let ts = now();
+    conn.run(move |c| start_step_up_tx(c, &device, &user, &sid, &state, &verifier, ts)).await?;
     Ok(Json(json!({ "url": url.to_string() })))
 }
 
@@ -1165,13 +1218,13 @@ pub(crate) mod db_tests {
         }
     }
 
-    fn grant(c: &mut DbConnInner, device: &str, uid: &str, now: NaiveDateTime) {
-        record_binding_tx(c, device, uid, "{}", true, now).unwrap();
-        assert_eq!(claim_binding_tx(c, device, uid, false, now).unwrap().map(|r| r.2), Some(true));
+    fn grant(c: &mut DbConnInner, device: &str, uid: &str, sid: &str, now: NaiveDateTime) {
+        record_binding_tx(c, device, uid, sid, "{}", true, now).unwrap();
+        assert_eq!(claim_binding_tx(c, device, uid, sid, false, now).unwrap().map(|r| r.2), Some(true));
     }
 
-    fn verified_step_up(c: &mut DbConnInner, device: &str, uid: &str, now: NaiveDateTime) {
-        start_step_up_tx(c, device, uid, &format!("{STEP_UP_PREFIX}{}", get_uuid()), "v", now).unwrap();
+    fn verified_step_up(c: &mut DbConnInner, device: &str, uid: &str, sid: &str, now: NaiveDateTime) {
+        start_step_up_tx(c, device, uid, sid, &format!("{STEP_UP_PREFIX}{}", get_uuid()), "v", now).unwrap();
         diesel::update(sso_stepup::table.find(device)).set(sso_stepup::verified.eq(true)).execute(c).unwrap();
     }
 
@@ -1195,19 +1248,26 @@ pub(crate) mod db_tests {
             let c = &mut db.open();
             let tid = tenant(c, TENANT_STATUS_ACTIVE);
             let (d1, d2) = (get_uuid(), get_uuid());
+            let (s1, s2) = (get_uuid(), get_uuid());
             let uid = user(c, &tid, &[&d1, &d2]);
             let other = user(c, &tid, &[&d1]);
             let now = Utc::now().naive_utc();
-            record_binding_tx(c, &d1, &uid, r#"{"code":"c"}"#, false, now).unwrap();
-            assert_eq!(claim_binding_tx(c, &d2, &uid, false, now).unwrap(), None, "another device");
-            assert_eq!(claim_binding_tx(c, &d1, &other, false, now).unwrap(), None, "another user");
+            record_binding_tx(c, &d1, &uid, &s1, r#"{"code":"c"}"#, false, now).unwrap();
+            assert_eq!(claim_binding_tx(c, &d2, &uid, &s1, false, now).unwrap(), None, "another device");
+            assert_eq!(claim_binding_tx(c, &d1, &other, &s1, false, now).unwrap(), None, "another user");
+            assert_eq!(claim_binding_tx(c, &d1, &uid, &s2, false, now).unwrap(), None, "another session");
+            assert_eq!(claim_binding_tx(c, &d1, &uid, "", false, now).unwrap(), None, "empty session");
             assert_eq!(
-                claim_binding_tx(c, &d1, &uid, false, now).unwrap(),
+                claim_binding_tx(c, &d1, &uid, &s1, false, now).unwrap(),
                 Some((r#"{"code":"c"}"#.to_owned(), false, false))
             );
-            assert_eq!(claim_binding_tx(c, &d1, &uid, false, now).unwrap(), None, "replay");
-            record_binding_tx(c, &d1, &uid, "{}", true, now).unwrap();
-            assert_eq!(claim_binding_tx(c, &d1, &uid, false, now + TimeDelta::seconds(61)).unwrap(), None, "expired");
+            assert_eq!(claim_binding_tx(c, &d1, &uid, &s1, false, now).unwrap(), None, "replay");
+            record_binding_tx(c, &d1, &uid, &s1, "{}", true, now).unwrap();
+            assert_eq!(
+                claim_binding_tx(c, &d1, &uid, &s1, false, now + TimeDelta::seconds(61)).unwrap(),
+                None,
+                "expired"
+            );
             assert_eq!(sso_keyring_bindings::table.find(&d1).count().get_result::<i64>(c).unwrap(), 0);
 
             let flow = |delivered| KeyringFlow {
@@ -1241,9 +1301,9 @@ pub(crate) mod db_tests {
                 let p = pending(delivered, true, true);
                 assert_eq!(p.delivered, delivered);
                 assert_eq!(serde_json::from_str::<Value>(&p.binding).unwrap()["handoff_expected"], true);
-                record_binding_tx(c, &d1, &uid, &p.binding, p.delivered, now).unwrap();
+                record_binding_tx(c, &d1, &uid, &s1, &p.binding, p.delivered, now).unwrap();
                 assert_eq!(
-                    claim_binding_tx(c, &d1, &uid, true, now).unwrap(),
+                    claim_binding_tx(c, &d1, &uid, &s1, true, now).unwrap(),
                     Some((p.binding.clone(), delivered, false))
                 );
             }
@@ -1257,44 +1317,47 @@ pub(crate) mod db_tests {
             let c = &mut db.open();
             let tid = tenant(c, TENANT_STATUS_ACTIVE);
             let d = get_uuid();
+            let (s, s_other) = (get_uuid(), get_uuid());
             let uid = user(c, &tid, &[&d]);
             let now = Utc::now().naive_utc();
 
             // "Continue without encryption key": not delivered, no allowance, initialize needs a step-up.
-            record_binding_tx(c, &d, &uid, "{}", false, now).unwrap();
-            assert_eq!(claim_binding_tx(c, &d, &uid, false, now).unwrap().map(|r| r.2), Some(false));
-            assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &keys(1), now)), step_up_required());
+            record_binding_tx(c, &d, &uid, &s, "{}", false, now).unwrap();
+            assert_eq!(claim_binding_tx(c, &d, &uid, &s, false, now).unwrap().map(|r| r.2), Some(false));
+            assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &s, &keys(1), now)), step_up_required());
             // An export-only claim grants no allowance even when delivered=true.
-            record_binding_tx(c, &d, &uid, "{}", true, now).unwrap();
-            assert_eq!(claim_binding_tx(c, &d, &uid, true, now).unwrap(), Some(("{}".to_owned(), true, false)));
-            assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &keys(1), now)), step_up_required());
+            record_binding_tx(c, &d, &uid, &s, "{}", true, now).unwrap();
+            assert_eq!(claim_binding_tx(c, &d, &uid, &s, true, now).unwrap(), Some(("{}".to_owned(), true, false)));
+            assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &s, &keys(1), now)), step_up_required());
             // Expired after 60 s.
-            grant(c, &d, &uid, now);
+            grant(c, &d, &uid, &s, now);
             assert_eq!(
-                answer(initialize_hosted_account(c, &d, &uid, &keys(1), now + TimeDelta::seconds(61))),
+                answer(initialize_hosted_account(c, &d, &uid, &s, &keys(1), now + TimeDelta::seconds(61))),
                 step_up_required()
             );
-            // Delivered: one write, then none.
-            grant(c, &d, &uid, now);
-            assert_eq!(code(initialize_hosted_account(c, &d, &uid, &keys(1), now)), Ok(()));
+            // Another login session on the same device cannot consume the allowance.
+            grant(c, &d, &uid, &s, now);
+            assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &s_other, &keys(2), now)), step_up_required());
+            // Delivered: one write by the initiating session, then none.
+            assert_eq!(code(initialize_hosted_account(c, &d, &uid, &s, &keys(1), now)), Ok(()));
             assert_eq!(wrap_of(c, &uid), Some(envelope(1)));
-            assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &keys(2), now)), step_up_required());
+            assert_eq!(answer(initialize_hosted_account(c, &d, &uid, &s, &keys(2), now)), step_up_required());
             // An initialised account gets no allowance, and a step-up cannot overwrite it.
-            record_binding_tx(c, &d, &uid, "{}", true, now).unwrap();
-            assert_eq!(claim_binding_tx(c, &d, &uid, false, now).unwrap().map(|r| r.2), Some(false));
-            verified_step_up(c, &d, &uid, now);
-            assert_eq!(code(initialize_hosted_account(c, &d, &uid, &keys(2), now)), Err(409));
+            record_binding_tx(c, &d, &uid, &s, "{}", true, now).unwrap();
+            assert_eq!(claim_binding_tx(c, &d, &uid, &s, false, now).unwrap().map(|r| r.2), Some(false));
+            verified_step_up(c, &d, &uid, &s, now);
+            assert_eq!(code(initialize_hosted_account(c, &d, &uid, &s, &keys(2), now)), Err(409));
             assert_eq!(wrap_of(c, &uid), Some(envelope(1)));
 
             // A master-password account (stock single-tenant leftovers) gets 409 even with a live proof.
-            let d2 = get_uuid();
+            let (d2, s2) = (get_uuid(), get_uuid());
             let mp = user(c, &tid, &[&d2]);
             diesel::update(users::table.find(&mp))
                 .set((users::password_hash.eq(vec![1u8]), users::akey.eq("k")))
                 .execute(c)
                 .unwrap();
-            verified_step_up(c, &d2, &mp, now);
-            assert_eq!(code(initialize_hosted_account(c, &d2, &mp, &keys(3), now)), Err(409));
+            verified_step_up(c, &d2, &mp, &s2, now);
+            assert_eq!(code(initialize_hosted_account(c, &d2, &mp, &s2, &keys(3), now)), Err(409));
         }
     }
 
@@ -1318,8 +1381,9 @@ pub(crate) mod db_tests {
 
             // The web first open still works afterwards.
             let now = Utc::now().naive_utc();
-            grant(c, &d, &uid, now);
-            initialize_hosted_account(c, &d, &uid, &keys(1), now).unwrap();
+            let s = get_uuid();
+            grant(c, &d, &uid, &s, now);
+            initialize_hosted_account(c, &d, &uid, &s, &keys(1), now).unwrap();
             let keyring_only = load(c, &uid);
             assert_eq!(code(refuse_stock_first_key(true, &keyring_only)), Ok(()));
             // `keys` is insert-only: "User has existing keypair".
@@ -1335,10 +1399,11 @@ pub(crate) mod db_tests {
             let c = &mut db.open();
             let tid = tenant(c, TENANT_STATUS_ACTIVE);
             let d = get_uuid();
+            let (s, s_other) = (get_uuid(), get_uuid());
             let uid = user(c, &tid, &[&d]);
             let now = Utc::now().naive_utc();
-            grant(c, &d, &uid, now);
-            initialize_hosted_account(c, &d, &uid, &keys(1), now).unwrap();
+            grant(c, &d, &uid, &s, now);
+            initialize_hosted_account(c, &d, &uid, &s, &keys(1), now).unwrap();
             // Keyring-only: no master password to remove the wrap with.
             let keyring_only = load(c, &uid);
             assert_eq!(code(delete_wrap_tx(c, &keyring_only, now)), Err(400));
@@ -1346,13 +1411,26 @@ pub(crate) mod db_tests {
             let mut with_password = load(c, &uid);
             with_password.password_hash = vec![9u8; 32];
             with_password.akey = "akey".into();
-            assert_eq!(answer(set_master_password_tx(c, &d, &with_password, now)), step_up_required(), "no step-up");
-            verified_step_up(c, &d, &uid, now - TimeDelta::seconds(STEP_UP_SECS + 1));
-            assert_eq!(answer(set_master_password_tx(c, &d, &with_password, now)), step_up_required(), "stale step-up");
-            verified_step_up(c, &d, &uid, now);
-            assert_eq!(code(set_master_password_tx(c, &d, &with_password, now)), Ok(()));
-            verified_step_up(c, &d, &uid, now);
-            assert_eq!(code(set_master_password_tx(c, &d, &with_password, now)), Err(409), "insert-only");
+            assert_eq!(
+                answer(set_master_password_tx(c, &d, &s, &with_password, now)),
+                step_up_required(),
+                "no step-up"
+            );
+            verified_step_up(c, &d, &uid, &s, now - TimeDelta::seconds(STEP_UP_SECS + 1));
+            assert_eq!(
+                answer(set_master_password_tx(c, &d, &s, &with_password, now)),
+                step_up_required(),
+                "stale step-up"
+            );
+            verified_step_up(c, &d, &uid, &s, now);
+            assert_eq!(
+                answer(set_master_password_tx(c, &d, &s_other, &with_password, now)),
+                step_up_required(),
+                "another session on same device"
+            );
+            assert_eq!(code(set_master_password_tx(c, &d, &s, &with_password, now)), Ok(()));
+            verified_step_up(c, &d, &uid, &s, now);
+            assert_eq!(code(set_master_password_tx(c, &d, &s, &with_password, now)), Err(409), "insert-only");
             assert_eq!(load(c, &uid).akey, "akey");
 
             // D5 then D3: remove with the password, add back insert-only.
@@ -1434,14 +1512,15 @@ pub(crate) mod db_tests {
                 let mut threads = Vec::new();
                 for (tag, device, racer) in [(1u8, d1.clone(), a), (2u8, d2.clone(), b)] {
                     let mut conn = db.open();
+                    let sid = get_uuid();
                     match racer {
-                        Racer::Allowance => grant(&mut conn, &device, &uid, now),
-                        Racer::StepUp => verified_step_up(&mut conn, &device, &uid, now),
+                        Racer::Allowance => grant(&mut conn, &device, &uid, &sid, now),
+                        Racer::StepUp => verified_step_up(&mut conn, &device, &uid, &sid, now),
                     }
                     let (barrier, uid) = (Arc::clone(&barrier), uid.clone());
                     threads.push(std::thread::spawn(move || {
                         barrier.wait();
-                        (tag, code(initialize_hosted_account(&mut conn, &device, &uid, &keys(tag), now)))
+                        (tag, code(initialize_hosted_account(&mut conn, &device, &uid, &sid, &keys(tag), now)))
                     }));
                 }
                 let results: Vec<(u8, Result<(), u16>)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
@@ -1479,13 +1558,13 @@ pub(crate) mod db_tests {
                 ("d: ordinary, deletion_scheduled", &closing, &closing, false, false),
                 ("e: tid mismatch", &active, &closing, false, false),
             ] {
-                let d = get_uuid();
+                let (d, s) = (get_uuid(), get_uuid());
                 let uid = user(c, tid, &[&d]);
-                record_binding_tx(c, &d, &uid, "{}", true, now.naive_utc()).unwrap();
+                record_binding_tx(c, &d, &uid, &s, "{}", true, now.naive_utc()).unwrap();
                 match admit(c, Scope::Either, tid, token_tid, export) {
                     Ok(export_only) => {
                         assert!(admitted, "{case} admitted");
-                        let claimed = claim_binding_tx(c, &d, &uid, export_only, now.naive_utc()).unwrap();
+                        let claimed = claim_binding_tx(c, &d, &uid, &s, export_only, now.naive_utc()).unwrap();
                         assert_eq!(
                             claimed.map(|r| r.2),
                             Some(!export_only),
@@ -1575,11 +1654,16 @@ pub(crate) mod db_tests {
             Some((Client::untracked(rocket).await.expect("rocket"), db))
         }
 
-        fn bearer(c: &mut DbConnInner, device: &str, uid: &str) -> Header<'static> {
+        fn bearer_with_sid(c: &mut DbConnInner, device: &str, uid: &str, sid: Option<&str>) -> Header<'static> {
             let user = load(c, uid);
             let device: Device = devices::table.find((device, uid)).first(c).unwrap();
-            let claims = LoginJwtClaims::default(&device, &user, &crate::auth::AuthMethod::Sso, Some("web".into()));
+            let mut claims = LoginJwtClaims::default(&device, &user, &crate::auth::AuthMethod::Sso, Some("web".into()));
+            claims.sid = sid.map(str::to_owned);
             Header::new("Authorization", format!("Bearer {}", encode_jwt(&claims)))
+        }
+
+        fn bearer(c: &mut DbConnInner, device: &str, uid: &str) -> Header<'static> {
+            bearer_with_sid(c, device, uid, Some(&format!("sid-{device}")))
         }
 
         /// Every column a first-key write could touch.
@@ -1655,7 +1739,7 @@ pub(crate) mod db_tests {
                 assert_eq!(key_row(c, &uid), before, "{what:?} wrote to the row");
             }
 
-            grant(c, &web, &uid, Utc::now().naive_utc());
+            grant(c, &web, &uid, &format!("sid-{web}"), Utc::now().naive_utc());
             let (status, body) = call(&client, bearer(c, &web, &uid), Call::Initialize(1)).await;
             assert_eq!(status, Status::Ok, "{body}");
             // Keyring-only: set-password and keys are still refused, and write nothing.
@@ -1747,9 +1831,9 @@ pub(crate) mod db_tests {
                     let (d1, d2) = (get_uuid(), get_uuid());
                     let uid = user(c, &tid, &[&d1, &d2]);
                     let now = Utc::now().naive_utc();
-                    grant(c, &d1, &uid, now);
+                    grant(c, &d1, &uid, &format!("sid-{d1}"), now);
                     if let Call::Initialize(_) = rival {
-                        grant(c, &d2, &uid, now);
+                        grant(c, &d2, &uid, &format!("sid-{d2}"), now);
                     }
                     let (a1, a2) = (bearer(c, &d1, &uid), bearer(c, &d2, &uid));
                     // Alternate which request is polled, and so reaches the database, first.
@@ -1773,6 +1857,102 @@ pub(crate) mod db_tests {
                     assert!(hash.is_empty() && akey.is_empty() && key_id.is_none() && stamp == "stamp", "{rival:?}");
                 }
             }
+        }
+
+        /// Two sessions on the same user and device: an older login session (or a token without
+        /// `sid`) cannot claim or consume the newer login session's binding, first-key allowance,
+        /// or verified step-up, and leaves those proofs intact for the initiating session.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn stale_session_cannot_consume_keyring_proof() {
+            let Some((client, db)) = hosted_client("stale_session_cannot_consume_keyring_proof").await else {
+                return;
+            };
+            let c = &mut db.open();
+            let tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let device = get_uuid();
+            let uid = user(c, &tid, &[&device]);
+            let (sid_old, sid_new) = (get_uuid(), get_uuid());
+            let old_auth = bearer_with_sid(c, &device, &uid, Some(&sid_old));
+            let new_auth = bearer_with_sid(c, &device, &uid, Some(&sid_new));
+            let no_sid_auth = bearer_with_sid(c, &device, &uid, None);
+            let now = Utc::now().naive_utc();
+
+            // 1. Binding claim: only the initiating login session can claim it.
+            record_binding_tx(c, &device, &uid, &sid_new, r#"{"handoff_expected":true}"#, true, now).unwrap();
+            let old_claim = client.post("/api/tenancy/keyring/binding").header(old_auth.clone()).dispatch().await;
+            assert_eq!(old_claim.status(), Status::NotFound);
+            let missing_claim =
+                client.post("/api/tenancy/keyring/binding").header(no_sid_auth.clone()).dispatch().await;
+            assert_eq!(missing_claim.status(), Status::Forbidden);
+            let new_claim = client.post("/api/tenancy/keyring/binding").header(new_auth.clone()).dispatch().await;
+            assert_eq!(new_claim.status(), Status::Ok);
+            let claim_body: Value = serde_json::from_str(&new_claim.into_string().await.unwrap()).unwrap();
+            assert_eq!(claim_body["allowance"], true);
+
+            // 2. First-key allowance: older session cannot consume the newer session's allowance.
+            let before = key_row(c, &uid);
+            let (status, body) = call(&client, old_auth.clone(), Call::Initialize(1)).await;
+            assert_eq!(status, Status::BadRequest, "{body}");
+            assert!(body.contains(STEP_UP_REQUIRED), "{body}");
+            assert_eq!(key_row(c, &uid), before);
+
+            let (status, body) = call(&client, no_sid_auth.clone(), Call::Initialize(1)).await;
+            assert_eq!(status, Status::Unauthorized, "{body}");
+            assert_eq!(key_row(c, &uid), before);
+
+            // Initiating session still owns its unspent allowance and succeeds.
+            let (status, body) = call(&client, new_auth.clone(), Call::Initialize(2)).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            assert_eq!(wrap_of(c, &uid), Some(envelope(2)));
+
+            // 3. Verified step-up for master-password setup: older session cannot consume it.
+            verified_step_up(c, &device, &uid, &sid_new, now);
+            let mp_body = json!({
+                "kdf": 0, "kdfIterations": 600_000,
+                "key": "2.session|akey", "masterPasswordHash": "session-hash",
+            });
+            let post_mp = async |auth: Header<'static>| {
+                let res = client
+                    .post("/api/tenancy/keyring/master-password")
+                    .header(ContentType::JSON)
+                    .header(auth)
+                    .body(mp_body.to_string())
+                    .dispatch()
+                    .await;
+                let st = res.status();
+                (st, res.into_string().await.unwrap_or_default())
+            };
+            let (status, body) = post_mp(old_auth).await;
+            assert_eq!(status, Status::BadRequest, "{body}");
+            assert!(body.contains(STEP_UP_REQUIRED), "{body}");
+            assert!(load(c, &uid).password_hash.is_empty());
+
+            let (status, body) = post_mp(no_sid_auth.clone()).await;
+            assert_eq!(status, Status::Unauthorized, "{body}");
+            assert!(load(c, &uid).password_hash.is_empty());
+
+            let no_sid_step_up = client.post("/api/tenancy/keyring/step-up/start").header(no_sid_auth).dispatch().await;
+            assert_eq!(no_sid_step_up.status(), Status::Unauthorized);
+
+            let (status, body) = post_mp(new_auth).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            assert!(!load(c, &uid).password_hash.is_empty());
+            assert_eq!(load(c, &uid).akey, "2.session|akey");
+
+            // 4. Verified step-up for initialize (no allowance): older session cannot consume it.
+            let uid2 = user(c, &tid, &[&device]);
+            verified_step_up(c, &device, &uid2, &sid_new, now);
+            let before2 = key_row(c, &uid2);
+            let (status, body) =
+                call(&client, bearer_with_sid(c, &device, &uid2, Some(&sid_old)), Call::Initialize(3)).await;
+            assert_eq!(status, Status::BadRequest, "{body}");
+            assert!(body.contains(STEP_UP_REQUIRED), "{body}");
+            assert_eq!(key_row(c, &uid2), before2);
+
+            let (status, body) =
+                call(&client, bearer_with_sid(c, &device, &uid2, Some(&sid_new)), Call::Initialize(4)).await;
+            assert_eq!(status, Status::Ok, "{body}");
+            assert_eq!(wrap_of(c, &uid2), Some(envelope(4)));
         }
     }
 }

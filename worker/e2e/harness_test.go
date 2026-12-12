@@ -221,6 +221,7 @@ func (e *env) accessToken(t *testing.T, u vaultUser) string {
 		"sstamp": e.str(t, "SELECT security_stamp FROM users WHERE uuid = $1", u.uuid),
 		"device": u.device(), "devicetype": "Linux", "client_id": "web",
 		"scope": []string{"api", "offline_access"}, "amr": []string{"Application"}, "tid": u.tenant,
+		"sid": "sid-" + u.uuid,
 	})
 }
 
@@ -233,7 +234,7 @@ func (e *env) refreshToken(u vaultUser, deviceToken string) string {
 	e.kyid.mu.Unlock()
 	now := time.Now().Unix()
 	return signRS256(e.vaultKey, map[string]any{"alg": "RS256", "typ": "JWT"}, map[string]any{
-		"nbf": now - 5, "exp": now + 28800, "abs_exp": now + 86400,
+		"nbf": now - 5, "exp": now + 28800, "abs_exp": now + 86400, "sid": "sid-" + u.uuid,
 		"iss": domain + "|login", "sub": "sso",
 		"device_token": deviceToken, "token": map[string]any{"Refresh": idpRT}, "tid": u.tenant,
 	})

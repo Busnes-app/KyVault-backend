@@ -305,6 +305,7 @@ table! {
     sso_keyring_bindings (device_uuid) {
         device_uuid -> Text,
         user_uuid -> Text,
+        session_id -> Text,
         binding -> Text,
         delivered -> Bool,
         expires_at -> Timestamp,
@@ -315,6 +316,7 @@ table! {
     sso_key_setup (device_uuid) {
         device_uuid -> Text,
         user_uuid -> Text,
+        session_id -> Text,
         expires_at -> Timestamp,
     }
 }
@@ -323,6 +325,7 @@ table! {
     sso_stepup (device_uuid) {
         device_uuid -> Text,
         user_uuid -> Text,
+        session_id -> Text,
         state -> Text,
         verifier -> Text,
         verified -> Bool,

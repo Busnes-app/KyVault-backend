@@ -452,7 +452,10 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
     let loaded_token = device.rotate_refresh_token();
     let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
     if let Some(binding) = keyring_binding {
-        binding.save(&device, conn).await?;
+        let Some(sid) = auth_tokens.access_claims.sid.as_deref().filter(|s| !s.trim().is_empty()) else {
+            err_code!("Hosted session missing session identifier", 500)
+        };
+        binding.save(&device, sid, conn).await?;
     }
 
     authenticated_response(&user, &mut device, auth_tokens, twofactor_token, &loaded_token, conn, ip).await

@@ -190,8 +190,9 @@ master password. Every route below answers `404` in single-tenant mode.
   (S256 PKCE only). `GET /identity/connect/authorize` refuses `keyring_pk` with `400`. The SSO
   redirect always carries an explicit empty fragment, so a stale `#kh=` cannot survive it.
 - After sign-in, `POST /api/tenancy/keyring/binding` returns the pending binding once, to the
-  same device, within 60 seconds. A delivered handoff on an uninitialised account also grants
-  the one first-key allowance.
+  same device and login session (`sid` claim on access and refresh tokens), within 60 seconds.
+  A delivered handoff on an uninitialised account also grants the one first-key allowance for
+  that session; step-ups are bound to the initiating session the same way.
 - `POST /api/tenancy/keyring/initialize` is the only path that writes the first account key
   (allowance or step-up). On an uninitialised account, stock clients get `403` with "Finish
   setting up Krotri Vault in the web vault or the Krotri Vault app." on set-password, keys and

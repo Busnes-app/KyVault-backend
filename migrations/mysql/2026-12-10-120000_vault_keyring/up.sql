@@ -12,6 +12,7 @@ ALTER TABLE sso_auth ADD COLUMN keyring_pk TEXT;
 CREATE TABLE sso_keyring_bindings (
     device_uuid  VARCHAR(255) NOT NULL PRIMARY KEY,
     user_uuid    VARCHAR(255) NOT NULL,
+    session_id   VARCHAR(255) NOT NULL,
     binding      TEXT NOT NULL,
     delivered    BOOLEAN NOT NULL,
     expires_at   DATETIME NOT NULL
@@ -21,6 +22,7 @@ CREATE TABLE sso_keyring_bindings (
 CREATE TABLE sso_key_setup (
     device_uuid  VARCHAR(255) NOT NULL PRIMARY KEY,
     user_uuid    VARCHAR(255) NOT NULL,
+    session_id   VARCHAR(255) NOT NULL,
     expires_at   DATETIME NOT NULL
 );
 
@@ -28,6 +30,7 @@ CREATE TABLE sso_key_setup (
 CREATE TABLE sso_stepup (
     device_uuid  VARCHAR(255) NOT NULL PRIMARY KEY,
     user_uuid    VARCHAR(255) NOT NULL,
+    session_id   VARCHAR(255) NOT NULL,
     state        VARCHAR(255) NOT NULL UNIQUE,
     verifier     TEXT NOT NULL,
     verified     BOOLEAN NOT NULL,

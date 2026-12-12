@@ -65,12 +65,35 @@ func (e *env) onboard(t *testing.T, m *member) {
 	}
 }
 
+func jwtPayload(t *testing.T, jwt string) map[string]any {
+	t.Helper()
+	parts := strings.Split(jwt, ".")
+	if len(parts) != 3 {
+		t.Fatalf("malformed JWT: %q", jwt)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	must(t, err)
+	var claims map[string]any
+	must(t, json.Unmarshal(raw, &claims))
+	return claims
+}
+
+func jwtSID(t *testing.T, jwt string) string {
+	t.Helper()
+	sid, _ := jwtPayload(t, jwt)["sid"].(string)
+	if sid == "" {
+		t.Fatalf("hosted JWT missing sid claim: %v", jwtPayload(t, jwt))
+	}
+	return sid
+}
+
 // keyringSetup is a hosted first open through POST /api/tenancy/keyring/initialize, then, with
 // m.password set, the optional master password (§3.2). Only the proofs are seeded: the
 // one-shot allowance a delivered keyring handoff grants, and a verified KyIdentity step-up.
 // Every key write goes through the real routes.
 func (e *env) keyringSetup(t *testing.T, base, token string, m *member, withPassword bool) {
 	t.Helper()
+	sid := jwtSID(t, token)
 	m.userKey = make([]byte, 64)
 	_, _ = rand.Read(m.userKey)
 	rk, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -84,8 +107,8 @@ func (e *env) keyringSetup(t *testing.T, base, token string, m *member, withPass
 	envelope := make([]byte, 97)
 	_, _ = rand.Read(envelope)
 	copy(envelope, []byte{1, 0, 0, 0, 1})
-	e.exec(t, `INSERT INTO sso_key_setup (device_uuid, user_uuid, expires_at)
-		VALUES ($1, $2, (now() AT TIME ZONE 'utc') + interval '1 minute')`, m.device(), m.uuid)
+	e.exec(t, `INSERT INTO sso_key_setup (device_uuid, user_uuid, session_id, expires_at)
+		VALUES ($1, $2, $3, (now() AT TIME ZONE 'utc') + interval '1 minute')`, m.device(), m.uuid, sid)
 	body, _ := json.Marshal(map[string]any{
 		"keyringUserKey": std.EncodeToString(envelope), "keyVersion": 1,
 		"publicKey": std.EncodeToString(pub), "encryptedPrivateKey": encString(m.userKey, m.privateKey),
@@ -96,9 +119,9 @@ func (e *env) keyringSetup(t *testing.T, base, token string, m *member, withPass
 	if !withPassword {
 		return
 	}
-	e.exec(t, `INSERT INTO sso_stepup (device_uuid, user_uuid, state, verifier, verified, created_at, expires_at)
-		VALUES ($1, $2, 'kykeyring.e2e', 'v', TRUE, now() AT TIME ZONE 'utc', (now() AT TIME ZONE 'utc') + interval '5 minutes')`,
-		m.device(), m.uuid)
+	e.exec(t, `INSERT INTO sso_stepup (device_uuid, user_uuid, session_id, state, verifier, verified, created_at, expires_at)
+		VALUES ($1, $2, $3, 'kykeyring.e2e', 'v', TRUE, now() AT TIME ZONE 'utc', (now() AT TIME ZONE 'utc') + interval '5 minutes')`,
+		m.device(), m.uuid, sid)
 	mk := masterKey(m.password, m.email, kdfIterations)
 	body, _ = json.Marshal(map[string]any{
 		"kdf": 0, "kdfIterations": kdfIterations,
@@ -534,15 +557,7 @@ func TestLiveHostedJourney(t *testing.T) {
 	t.Run("2b3 hosted session ceilings cap web SSO refresh and refuse expired or unbounded tokens", func(t *testing.T) {
 		decodePayload := func(jwt string) map[string]any {
 			t.Helper()
-			parts := strings.Split(jwt, ".")
-			if len(parts) != 3 {
-				t.Fatalf("malformed JWT: %q", jwt)
-			}
-			raw, err := base64.RawURLEncoding.DecodeString(parts[1])
-			must(t, err)
-			var claims map[string]any
-			must(t, json.Unmarshal(raw, &claims))
-			return claims
+			return jwtPayload(t, jwt)
 		}
 		intClaim := func(m map[string]any, key string) int64 {
 			t.Helper()
@@ -645,6 +660,12 @@ func TestLiveHostedJourney(t *testing.T) {
 			t.Fatalf("keyring refresh returned no refresh_token: %s", krr.body)
 		}
 		krRef2 := decodePayload(*krRefreshed.RefreshToken)
+		krAcc2 := decodePayload(krRefreshed.AccessToken)
+		krSID := jwtSID(t, kr.AccessToken)
+		if krRef["sid"] != krSID || krAcc2["sid"] != krSID || krRef2["sid"] != krSID {
+			t.Fatalf("keyring session id not preserved across refresh: acc=%v ref=%v acc2=%v ref2=%v",
+				krAcc["sid"], krRef["sid"], krAcc2["sid"], krRef2["sid"])
+		}
 		if gotAbs := intClaim(krRef2, "abs_exp"); gotAbs != krAbs {
 			t.Fatalf("keyring refresh changed abs_exp from %d to %d", krAbs, gotAbs)
 		}
@@ -652,7 +673,7 @@ func TestLiveHostedJourney(t *testing.T) {
 			t.Fatalf("keyring refresh idle exp %d exceeded 8 h or abs_exp %d", gotIdle, krAbs)
 		}
 
-		// Plant a known device token and verify boundary refusals: idle expired, abs_exp expired, missing abs_exp.
+		// Plant a known device token and verify boundary refusals: idle expired, abs_exp expired, missing abs_exp, missing sid.
 		devTok := "rt-ceiling-" + bob.uuid
 		e.exec(t, "UPDATE devices SET refresh_token = $3 WHERE uuid = $1 AND user_uuid = $2", bob.device(), bob.uuid, devTok)
 		now := time.Now().Unix()
@@ -661,19 +682,24 @@ func TestLiveHostedJourney(t *testing.T) {
 			claims map[string]any
 		}{
 			{"idle expired at boundary", map[string]any{
-				"nbf": now - 10, "exp": now, "abs_exp": now + 3600,
+				"nbf": now - 10, "exp": now, "abs_exp": now + 3600, "sid": "sid-ceiling-1",
 				"iss": domain + "|login", "sub": "sso", "device_token": devTok,
 				"token": map[string]any{"Refresh": "unused-1"}, "tid": orgB,
 			}},
 			{"absolute cap reached at boundary", map[string]any{
-				"nbf": now - 10, "exp": now + 3600, "abs_exp": now,
+				"nbf": now - 10, "exp": now + 3600, "abs_exp": now, "sid": "sid-ceiling-2",
 				"iss": domain + "|login", "sub": "sso", "device_token": devTok,
 				"token": map[string]any{"Refresh": "unused-2"}, "tid": orgB,
 			}},
 			{"missing abs_exp fails closed", map[string]any{
-				"nbf": now - 10, "exp": now + 3600,
+				"nbf": now - 10, "exp": now + 3600, "sid": "sid-ceiling-3",
 				"iss": domain + "|login", "sub": "sso", "device_token": devTok,
 				"token": map[string]any{"Refresh": "unused-3"}, "tid": orgB,
+			}},
+			{"missing sid fails closed", map[string]any{
+				"nbf": now - 10, "exp": now + 3600, "abs_exp": now + 3600,
+				"iss": domain + "|login", "sub": "sso", "device_token": devTok,
+				"token": map[string]any{"Refresh": "unused-4"}, "tid": orgB,
 			}},
 		} {
 			forged := signRS256(e.vaultKey, map[string]any{"alg": "RS256", "typ": "JWT"}, tc.claims)

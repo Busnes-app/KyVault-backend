@@ -271,6 +271,8 @@ pub struct LoginJwtClaims {
     pub tid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 impl LoginJwtClaims {
@@ -328,6 +330,7 @@ impl LoginJwtClaims {
             amr: vec!["Application".into()],
             tid: user.tenant_id.clone(),
             export_only: None,
+            sid: None,
         }
     }
 
@@ -700,6 +703,7 @@ pub struct Headers {
     pub device: Device,
     pub user: User,
     pub ip: ClientIp,
+    pub session_id: Option<String>,
 }
 
 /// A hosted `export_only` session (KyIdentity `export_only` claim) on its one export route.
@@ -840,6 +844,7 @@ impl Headers {
         };
 
         let export = claims.export_only.unwrap_or(false);
+        let session_id = claims.sid.filter(|s| !s.trim().is_empty());
         if !CONFIG.is_multi_tenant() && !user.enabled {
             err_handler!("User is disabled")
         }
@@ -895,6 +900,7 @@ impl Headers {
                 device,
                 user,
                 ip,
+                session_id,
             },
             export,
         ))
@@ -1128,6 +1134,7 @@ impl From<ManagerHeaders> for Headers {
             device: h.device,
             user: h.user,
             ip: h.ip,
+            session_id: None,
         }
     }
 }
@@ -1169,6 +1176,7 @@ impl From<ManagerHeadersLoose> for Headers {
             device: h.device,
             user: h.user,
             ip: h.ip,
+            session_id: None,
         }
     }
 }
@@ -1259,6 +1267,7 @@ impl From<OrgMemberHeaders> for Headers {
             device: h.device,
             user: h.user,
             ip: h.ip,
+            session_id: None,
         }
     }
 }
@@ -1491,6 +1500,8 @@ pub struct RefreshJwtClaims {
     pub export_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abs_exp: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1538,6 +1549,7 @@ impl AuthTokens {
             tid: user.tenant_id.clone(),
             export_only: None,
             abs_exp: None,
+            sid: None,
         };
 
         Self {
@@ -1633,20 +1645,25 @@ mod tests {
             tid: None,
             export_only: None,
             abs_exp: None,
+            sid: None,
         };
         let v = serde_json::to_value(&claims).unwrap();
         assert!(v.get("abs_exp").is_none());
+        assert!(v.get("sid").is_none());
         assert!(v.get("native_session").is_none());
 
         let hosted = RefreshJwtClaims {
             abs_exp: Some(300),
             tid: Some("org-1".to_owned()),
+            sid: Some("sid-1".to_owned()),
             ..claims
         };
         let hv = serde_json::to_value(&hosted).unwrap();
         assert_eq!(hv["abs_exp"], 300);
+        assert_eq!(hv["sid"], "sid-1");
         assert!(hv.get("native_session").is_none());
         let roundtrip: RefreshJwtClaims = serde_json::from_value(hv).unwrap();
         assert_eq!(roundtrip.abs_exp, Some(300));
+        assert_eq!(roundtrip.sid.as_deref(), Some("sid-1"));
     }
 }
