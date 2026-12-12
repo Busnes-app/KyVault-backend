@@ -53,7 +53,7 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
-	vault, err := vaultapi.New(cfg.VaultAPIURL, cfg.InternalSecret, nil)
+	vault, err := vaultapi.New(cfg.VaultAPIURL, cfg.InternalSecret, cfg.StaffOrgID, nil)
 	if err != nil {
 		return err
 	}
@@ -78,6 +78,7 @@ func run(logger *slog.Logger) error {
 		Vault:              vault,
 		State:              st,
 		Cells:              cfg.Cells,
+		StaffOrgID:         cfg.StaffOrgID,
 		Issuer:             cfg.OIDCIssuer,
 		StorageWantBytes:   cfg.StorageWantBytes,
 		StorageRenewBefore: cfg.StorageRenewBefore,

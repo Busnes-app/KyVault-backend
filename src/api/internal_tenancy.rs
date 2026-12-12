@@ -14,6 +14,7 @@ use chrono::Utc;
 use rocket::{
     Request, Route,
     http::Status,
+    outcome::try_outcome,
     request::{FromRequest, Outcome},
     serde::json::{Json, Value},
 };
@@ -62,8 +63,8 @@ pub fn routes() -> Vec<Route> {
     ]
 }
 
-/// Request guard for every internal route.
-pub struct InternalTenancyAuth;
+/// Health needs only the bearer so the worker can diagnose configuration drift.
+struct InternalBearer;
 
 fn authorize(multi_tenant: bool, secret: Option<&str>, authorization: Option<&str>) -> Result<(), Status> {
     if !multi_tenant {
@@ -79,7 +80,7 @@ fn authorize(multi_tenant: bool, secret: Option<&str>, authorization: Option<&st
 }
 
 #[rocket::async_trait]
-impl<'r> FromRequest<'r> for InternalTenancyAuth {
+impl<'r> FromRequest<'r> for InternalBearer {
     type Error = ();
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
@@ -101,6 +102,29 @@ impl<'r> FromRequest<'r> for InternalTenancyAuth {
     }
 }
 
+/// Bind each operation to the replica handling it, including cleanup page reads.
+struct InternalTenancyAuth {
+    staff_org_id: String,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for InternalTenancyAuth {
+    type Error = ();
+
+    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        try_outcome!(InternalBearer::from_request(request).await);
+        let Some(staff_org_id) = CONFIG.staff_org_id() else {
+            return Outcome::Error((Status::ServiceUnavailable, ()));
+        };
+        if !request.headers().get("X-Ky-Staff-Org-ID").eq([staff_org_id.as_str()]) {
+            return Outcome::Error((Status::PreconditionFailed, ()));
+        }
+        Outcome::Success(Self {
+            staff_org_id,
+        })
+    }
+}
+
 /// Disconnects after the transaction committed, locally and on every replica.
 fn deliver(kicks: Kicks) {
     for uid in kicks.users {
@@ -118,22 +142,24 @@ fn now() -> i64 {
 }
 
 #[get("/health")]
-fn health(_auth: InternalTenancyAuth) -> Json<Value> {
+fn health(_auth: InternalBearer) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "multi_tenant": CONFIG.is_multi_tenant(),
         "cells": CONFIG.served_cells(),
+        "staff_org_id": CONFIG.staff_org_id().unwrap_or_default(),
     }))
 }
 
 #[post("/orgs/reconcile", data = "<data>")]
 async fn reconcile_orgs(
-    _auth: InternalTenancyAuth,
+    auth: InternalTenancyAuth,
     conn: DbConn,
     data: Json<ops::ReconcileRequest>,
 ) -> ApiResult<Json<ops::ReconcileResponse>> {
     let cells = CONFIG.served_cells();
-    let (resp, kicks) = conn.run(move |c| ops::reconcile_orgs(c, &data, &cells, now())).await?;
+    let (resp, kicks) =
+        conn.run(move |c| ops::reconcile_orgs(c, &data, &cells, Some(&auth.staff_org_id), now())).await?;
     deliver(kicks);
     Ok(Json(resp))
 }
@@ -175,33 +201,34 @@ async fn erase_user(
 }
 
 #[post("/tenants/<tenant_id>/purge/begin")]
-async fn purge_begin(_auth: InternalTenancyAuth, conn: DbConn, tenant_id: &str) -> ApiResult<Json<ops::PurgeResponse>> {
+async fn purge_begin(auth: InternalTenancyAuth, conn: DbConn, tenant_id: &str) -> ApiResult<Json<ops::PurgeResponse>> {
     let tid = tenant_id.to_owned();
     let authority = CONFIG.sso_authority();
     let cells = CONFIG.served_cells();
-    let (resp, kicks) = conn.run(move |c| ops::purge_begin(c, &tid, &authority, &cells, now())).await?;
+    let (resp, kicks) =
+        conn.run(move |c| ops::purge_begin(c, &tid, &authority, &cells, Some(&auth.staff_org_id), now())).await?;
     deliver(kicks);
     Ok(Json(resp))
 }
 
 #[get("/cleanup/pending?<limit>")]
 async fn cleanup_pending(
-    _auth: InternalTenancyAuth,
+    auth: InternalTenancyAuth,
     conn: DbConn,
     limit: Option<i64>,
 ) -> ApiResult<Json<ops::PendingResponse>> {
     let cells = CONFIG.served_cells();
-    Ok(Json(conn.run(move |c| ops::cleanup_pending(c, limit, &cells, now())).await?))
+    Ok(Json(conn.run(move |c| ops::cleanup_pending(c, limit, &cells, Some(&auth.staff_org_id), now())).await?))
 }
 
 #[post("/cleanup/complete", data = "<data>")]
 async fn cleanup_complete(
-    _auth: InternalTenancyAuth,
+    auth: InternalTenancyAuth,
     conn: DbConn,
     data: Json<ops::CompleteRequest>,
 ) -> ApiResult<Json<ops::CompleteResponse>> {
     let cells = CONFIG.served_cells();
-    Ok(Json(conn.run(move |c| ops::cleanup_complete(c, &data, &cells, now())).await?))
+    Ok(Json(conn.run(move |c| ops::cleanup_complete(c, &data, &cells, Some(&auth.staff_org_id), now())).await?))
 }
 
 #[post("/storage/prepare", data = "<data>")]

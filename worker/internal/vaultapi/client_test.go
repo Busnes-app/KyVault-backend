@@ -15,6 +15,13 @@ func TestBearerPathAndStatus(t *testing.T) {
 	var gotPath, gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath, gotAuth = r.URL.EscapedPath(), r.Header.Get("Authorization")
+		if got := r.Header.Get("X-Ky-Staff-Org-ID"); got != "staff" {
+			t.Errorf("%s staff ID = %q", r.URL.Path, got)
+		}
+		if strings.HasSuffix(r.URL.Path, "/cleanup/pending") {
+			_, _ = w.Write([]byte(`{"items":[]}`))
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/purge/begin") {
 			_, _ = w.Write([]byte(`{"status":"purge_pending","pending_deletions":5}`))
 			return
@@ -22,7 +29,7 @@ func TestBearerPathAndStatus(t *testing.T) {
 		http.Error(w, `{"error":"bad"}`, http.StatusUnprocessableEntity)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/", secret, nil)
+	c, err := New(srv.URL+"/", secret, "staff", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,6 +39,9 @@ func TestBearerPathAndStatus(t *testing.T) {
 	}
 	if gotPath != "/internal/tenancy/v1/tenants/org%2F..%2Fx/purge/begin" || gotAuth != "Bearer "+secret {
 		t.Fatalf("path %q auth %q", gotPath, gotAuth)
+	}
+	if _, err := c.PendingCleanup(context.Background(), 1); err != nil {
+		t.Fatal(err)
 	}
 	_, err = c.SyncUser(context.Background(), SyncRequest{})
 	var se *StatusError
@@ -54,7 +64,7 @@ func TestRefusesRedirectsAndOversizedAnswers(t *testing.T) {
 		_, _ = w.Write([]byte(`{"items":["` + strings.Repeat("x", maxResponse) + `"]}`))
 	}))
 	defer srv.Close()
-	c, _ := New(srv.URL, secret, nil)
+	c, _ := New(srv.URL, secret, "staff", nil)
 	if _, err := c.Health(context.Background()); err == nil || leaked {
 		t.Fatalf("redirect followed (err %v, leaked %v)", err, leaked)
 	}
@@ -68,7 +78,7 @@ func TestMissingListsAreErrors(t *testing.T) {
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer srv.Close()
-	c, _ := New(srv.URL, secret, nil)
+	c, _ := New(srv.URL, secret, "staff", nil)
 	if _, err := c.PendingCleanup(context.Background(), 1); err == nil {
 		t.Error("cleanup/pending without items accepted")
 	}

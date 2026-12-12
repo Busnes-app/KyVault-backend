@@ -13,6 +13,7 @@ func setBase(t *testing.T) {
 	for k, v := range map[string]string{
 		"DATABASE_URL":                "postgres://w@db/worker",
 		"KY_CELLS":                    "eu-west-1,eu-west-2",
+		"KY_STAFF_ORG_ID":             "staff",
 		"VAULT_INTERNAL_API_URL":      "http://vault:8000",
 		"TENANCY_INTERNAL_API_SECRET": strings.Repeat("s", 32),
 		"SSO_AUTHORITY":               "https://id.example/",
@@ -42,6 +43,30 @@ func TestDefaults(t *testing.T) {
 	}
 	if cfg.OrgPollInterval != 30*time.Second || cfg.ReconcileFromZero {
 		t.Fatalf("intervals: %+v", cfg)
+	}
+}
+
+func TestStaffOrgIDConfig(t *testing.T) {
+	setBase(t)
+	t.Setenv("KY_STAFF_ORG_ID", "00000000-0000-4000-8000-000000000001")
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StaffOrgID != "00000000-0000-4000-8000-000000000001" {
+		t.Fatalf("StaffOrgID = %q", cfg.StaffOrgID)
+	}
+	if err := os.Unsetenv("KY_STAFF_ORG_ID"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KY_STAFF_ORG_ID") {
+		t.Errorf("missing KY_STAFF_ORG_ID accepted: %v", err)
+	}
+	for _, bad := range []string{"", "  ", "\t\n", "../etc", "org/bad", "has space", strings.Repeat("a", 129)} {
+		t.Setenv("KY_STAFF_ORG_ID", bad)
+		if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KY_STAFF_ORG_ID") {
+			t.Errorf("KY_STAFF_ORG_ID=%q accepted: %v", bad, err)
+		}
 	}
 }
 

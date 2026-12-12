@@ -60,6 +60,7 @@ const (
 	cellB         = "eu-west-2"
 	foreignCell   = "us-east-1"
 	servedCells   = cellA + "," + cellB
+	staffOrgID    = "00000000-0000-4000-8000-000000000001"
 	domain        = "https://vault.e2e.test"
 	bucket        = "kyvault"
 	s3Access      = "e2eaccesskey"
@@ -172,7 +173,8 @@ func callErr(method, u string, hdr map[string]string, body []byte) (resp, error)
 
 func internal(t *testing.T, base, method, path string, body any) resp {
 	t.Helper()
-	hdr := map[string]string{"Authorization": "Bearer " + internalToken, "Content-Type": "application/json"}
+	hdr := bearer(internalToken)
+	hdr["X-Ky-Staff-Org-ID"] = staffOrgID
 	var raw []byte
 	if body != nil {
 		raw, _ = json.Marshal(body)
@@ -764,6 +766,7 @@ func replicaEnv(port string) []string {
 		"DATABASE_URL=postgresql://vault:vaultpw@127.0.0.1:" + pgPort + "/vault",
 		"TENANCY_MODE=multi",
 		"KY_CELLS=" + servedCells,
+		"KY_STAFF_ORG_ID=" + staffOrgID,
 		"TENANCY_INTERNAL_API_SECRET=" + internalToken,
 		"TENANCY_INTERNAL_LISTEN=127.0.0.1:" + internalPorts[port],
 		"TENANCY_PG_NOTIFY_ENABLED=true",
@@ -942,6 +945,7 @@ func (e *env) startWorker(t *testing.T, fromZero bool) {
 		"WORKER_LISTEN_ADDR=127.0.0.1:" + workerPort,
 		"DATABASE_URL=" + pgURL,
 		"KY_CELLS=" + servedCells,
+		"KY_STAFF_ORG_ID=" + staffOrgID,
 		"VAULT_INTERNAL_API_URL=" + internalBase[r1],
 		"TENANCY_INTERNAL_API_SECRET=" + internalToken,
 		"SSO_AUTHORITY=" + issuer, "SSO_CLIENT_ID=" + clientID, "SSO_CLIENT_SECRET=" + clientSecret,

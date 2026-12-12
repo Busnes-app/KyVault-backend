@@ -38,6 +38,11 @@ pub fn parse_internal_listen(raw: &str) -> Option<std::net::SocketAddr> {
     (private && addr.port() != 0).then_some(addr)
 }
 
+/// Validates a tenant / organization ID (`^[A-Za-z0-9_-]{1,128}$`).
+pub fn is_valid_tenant_id(value: &str) -> bool {
+    (1..=128).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Validates a cell / home_region slug (`^[a-z][a-z0-9-]{1,31}$`).
 pub fn is_valid_cell_slug(slug: &str) -> bool {
     let bytes = slug.as_bytes();

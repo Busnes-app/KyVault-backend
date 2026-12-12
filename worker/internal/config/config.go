@@ -31,6 +31,9 @@ type Config struct {
 	// Cells is the set of home_region slugs this deployment serves (KY_CELLS, C1/C2/C5).
 	Cells []string
 
+	// StaffOrgID is the required platform staff organization ID (KY_STAFF_ORG_ID).
+	StaffOrgID string
+
 	// Rust vault private management API.
 	VaultAPIURL    string
 	InternalSecret string
@@ -104,6 +107,7 @@ func LoadFromEnv() (Config, error) {
 		ListenAddr:         envOr("WORKER_LISTEN_ADDR", "127.0.0.1:8085"),
 		DatabaseURL:        env("DATABASE_URL"),
 		Cells:              cells,
+		StaffOrgID:         env("KY_STAFF_ORG_ID"),
 		VaultAPIURL:        strings.TrimRight(env("VAULT_INTERNAL_API_URL"), "/"),
 		InternalSecret:     env("TENANCY_INTERNAL_API_SECRET"),
 		KyIdentityURL:      strings.TrimRight(envOr("KYIDENTITY_BASE_URL", issuer), "/"),
@@ -177,6 +181,9 @@ func (c Config) Validate() error {
 	if err := ValidateCells(c.Cells); err != nil {
 		errs = append(errs, fmt.Errorf("KY_CELLS: %w", err))
 	}
+	if !IsValidTenantID(c.StaffOrgID) {
+		errs = append(errs, errors.New("KY_STAFF_ORG_ID: a valid tenant ID is required"))
+	}
 	if c.DatabaseURL != "" && !strings.HasPrefix(c.DatabaseURL, "postgres://") && !strings.HasPrefix(c.DatabaseURL, "postgresql://") {
 		errs = append(errs, errors.New("DATABASE_URL must be a PostgreSQL connection string"))
 	}
@@ -207,6 +214,21 @@ func (c Config) Validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// IsValidTenantID reports whether s matches ^[A-Za-z0-9_-]{1,128}$, matching the Rust server's
+// tenant ID grammar.
+func IsValidTenantID(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // IsValidCellSlug reports whether s matches ^[a-z][a-z0-9-]{1,31}$, the cell / home_region

@@ -905,6 +905,8 @@ make_config! {
         tenancy_mode:                   String, false,  def,    "single".to_owned();
         /// Served cells |> Comma-separated cell slugs served by this KyVault deployment (1..=32 slugs matching ^[a-z][a-z0-9-]{1,31}$, required when TENANCY_MODE=multi)
         ky_cells:                       String, false,  def,    String::new();
+        /// Staff organization ID |> Platform staff organization ID (1..=128 ASCII alphanumeric, '_' or '-', required when TENANCY_MODE=multi)
+        ky_staff_org_id:                String, false,  def,    String::new();
         /// Internal management API secret |> Pre-provisioned shared secret (>= 32 chars) authenticating kyvault-worker calls to /internal/tenancy/v1/* (required when TENANCY_MODE=multi)
         tenancy_internal_api_secret:    Pass,   false,  option;
         /// Internal management API listener |> A loopback or private IP literal and port (e.g. 10.0.0.5:8081) serving /internal/tenancy/v1/* (required when TENANCY_MODE=multi). Never the public port
@@ -1224,6 +1226,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
             {
                 if let Err(msg) = crate::tenancy::parse_ky_cells(&cfg.ky_cells) {
                     err!(msg);
+                }
+                let staff_org = cfg.ky_staff_org_id.trim();
+                if !crate::tenancy::is_valid_tenant_id(staff_org) {
+                    err!("`KY_STAFF_ORG_ID` must be 1..=128 ASCII alphanumeric, '_' or '-' characters");
                 }
                 if !cfg.sso_enabled || !cfg.sso_only {
                     err!("`SSO_ENABLED=true` and `SSO_ONLY=true` are required when `TENANCY_MODE=multi`");
@@ -1905,6 +1911,17 @@ impl Config {
         crate::tenancy::parse_ky_cells(&self.ky_cells()).unwrap_or_default()
     }
 
+    /// Returns the configured platform staff organization ID, if set and valid.
+    pub fn staff_org_id(&self) -> Option<String> {
+        let raw = self.ky_staff_org_id();
+        let trimmed = raw.trim();
+        if crate::tenancy::is_valid_tenant_id(trimmed) {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        }
+    }
+
     /// Tests whether Bitwarden Send is allowed. Unconditionally disabled in hosted multi-tenant mode (v1 policy).
     pub fn is_sends_allowed(&self) -> bool {
         !self.is_multi_tenant() && self.sends_allowed()
@@ -2200,6 +2217,7 @@ mod tests {
         let mut cfg = ConfigBuilder::default().build();
         cfg.tenancy_mode = "multi".to_owned();
         cfg.ky_cells = "eu-central-1".to_owned();
+        cfg.ky_staff_org_id = "staff".to_owned();
         cfg.sso_enabled = true;
         cfg.sso_only = true;
         cfg.sso_client_id = "kyvault-client".to_owned();
@@ -2458,6 +2476,32 @@ mod tests {
                 ),
                 "unexpected error for {bad_issuer:?}: {err}"
             );
+        }
+    }
+
+    #[cfg(all(postgresql, any(feature = "hosted", feature = "kye2e")))]
+    #[test]
+    fn multi_tenant_requires_ky_staff_org_id() {
+        let mut cfg = valid_multi_tenant_config();
+        cfg.ky_staff_org_id = ConfigBuilder::default().build().ky_staff_org_id;
+        let err = validate_config(&cfg, false).expect_err("unset KY_STAFF_ORG_ID must be refused");
+        assert!(err.to_string().contains("KY_STAFF_ORG_ID"), "unexpected error: {err}");
+    }
+
+    #[cfg(all(postgresql, any(feature = "hosted", feature = "kye2e")))]
+    #[test]
+    fn multi_tenant_validates_ky_staff_org_id() {
+        let mut cfg = valid_multi_tenant_config();
+        cfg.ky_staff_org_id = "00000000-0000-4000-8000-000000000001".to_owned();
+        validate_config(&cfg, false).expect("valid KY_STAFF_ORG_ID should pass");
+
+        for bad in [" \t\n", "", "../etc", "org/bad", "has space", &"a".repeat(129)] {
+            let mut bad_cfg = valid_multi_tenant_config();
+            bad_cfg.ky_staff_org_id = bad.to_owned();
+            let Err(err) = validate_config(&bad_cfg, false) else {
+                panic!("invalid KY_STAFF_ORG_ID {bad:?} must be refused");
+            };
+            assert!(err.to_string().contains("KY_STAFF_ORG_ID"), "unexpected error: {err}");
         }
     }
 

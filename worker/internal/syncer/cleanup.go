@@ -79,6 +79,9 @@ func (s *Syncer) eraseItem(ctx context.Context, it vaultapi.CleanupItem) error {
 		}
 		return s.Sends.DeleteObject(ctx, it.ObjectKey)
 	default: // tenant_prefix: a tenant's tree exists under both roots
+		if s.isStaffOrg(it.TenantID) {
+			return errors.New("refusing prefix cleanup for configured staff org")
+		}
 		if s.Attachments == nil || s.Sends == nil {
 			return fmt.Errorf("attachments and sends %w", errNotConfigured)
 		}

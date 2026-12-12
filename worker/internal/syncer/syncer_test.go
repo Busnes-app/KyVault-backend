@@ -31,6 +31,7 @@ const (
 	issuer   = "https://id.example"
 	clientID = "kyvault"
 	secret   = "client-secret"
+	staffOrg = "00000000-0000-4000-8000-000000000001"
 	orgA     = "aaaaaaaa-0000-4000-8000-000000000001"
 	orgB     = "bbbbbbbb-0000-4000-8000-000000000002"
 	orgC     = "cccccccc-0000-4000-8000-000000000003"
@@ -176,8 +177,9 @@ func (id *identity) sawQuery(prefix string) bool {
 func newSyncer(t *testing.T) (*Syncer, *identity, *fakevault.Vault) {
 	id, dir := newIdentity(t)
 	v := fakevault.New(t)
+	v.StaffOrgID = staffOrg
 	v.Cells = []string{"eu-west-1", "eu-west-2"}
-	return &Syncer{Directory: dir, Vault: v.Client(t), State: state.NewMemory(), Cells: []string{"eu-west-1", "eu-west-2"}, Issuer: issuer,
+	return &Syncer{StaffOrgID: staffOrg, Directory: dir, Vault: v.Client(t), State: state.NewMemory(), Cells: []string{"eu-west-1", "eu-west-2"}, Issuer: issuer,
 		StorageWantBytes: 256 << 20, StorageRenewBefore: 180 * time.Second}, id, v
 }
 
@@ -659,5 +661,125 @@ func TestReconcileRefusesSingleTenantVaultAndOrdersOrgsFirst(t *testing.T) {
 	}
 	if strings.Join(order, ",") != "orgs/reconcile,users/erase" {
 		t.Fatalf("order = %v", order)
+	}
+}
+
+// Staff org deleted/deletion_scheduled snapshots are not forwarded to reconcile,
+// BeginPurge is refused even if returned in PurgeRequiredTenantIDs, and Reconcile refuses
+// mismatched KY_STAFF_ORG_ID between worker and vault.
+func TestSyncOrgsAndReconcileRefuseStaffOrgPurge(t *testing.T) {
+	s, id, v := newSyncer(t)
+
+	// 1. Reconcile rejects mismatched staff_org_id between worker and vault.
+	v.StaffOrgID = ""
+	if err := s.Reconcile(context.Background(), true); err == nil {
+		t.Fatal("Reconcile accepted mismatched staff_org_id")
+	}
+	v.StaffOrgID = staffOrg
+
+	// 2. SyncOrgs skips deleted and deletion_scheduled for the staff org while applying
+	//    customer orgs and refusing BeginPurge for the staff org even if the vault names it.
+	id.orgs = []map[string]any{
+		org(staffOrg, 1, "deleted", false),
+		org(staffOrg, 2, "deletion_scheduled", true),
+		org(orgA, 3, "deleted", false),
+	}
+	v.PurgeRequired = []string{staffOrg, orgA}
+	if err := s.SyncOrgs(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	reconciles := fakevault.CallsTo[vaultapi.ReconcileRequest](v, "orgs/reconcile")
+	for _, req := range reconciles {
+		for _, o := range req.Orgs {
+			if o.ID == staffOrg {
+				t.Fatalf("staff org deletion was forwarded to vault reconcile: %+v", o)
+			}
+		}
+	}
+	paths := v.Paths()
+	if slices.Contains(paths, "tenants/"+staffOrg+"/purge/begin") {
+		t.Fatalf("BeginPurge was called for staff org: paths=%v", paths)
+	}
+	if !slices.Contains(paths, "tenants/"+orgA+"/purge/begin") {
+		t.Fatalf("BeginPurge was not called for customer org %s: paths=%v", orgA, paths)
+	}
+}
+
+func TestReconcileRequiresStaffOrgID(t *testing.T) {
+	s, _, v := newSyncer(t)
+	s.StaffOrgID, v.StaffOrgID = "", ""
+	if err := s.Reconcile(context.Background(), true); err == nil {
+		t.Fatal("Reconcile accepted two empty staff IDs")
+	}
+}
+
+func TestSyncOrgsProtectsStaffStatusAndCell(t *testing.T) {
+	s, id, v := newSyncer(t)
+	ctx := context.Background()
+	id.orgs = []map[string]any{org(staffOrg, 1, "active", true)}
+	if err := s.SyncOrgs(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	id.orgs = append(id.orgs,
+		org(staffOrg, 2, "suspended", true),
+		org(staffOrg, 3, "active", false),
+		orgInCell(staffOrg, "eu-west-2", 4, "active", true),
+		orgInCell(staffOrg, "us-east-1", 5, "active", true),
+		org(orgA, 6, "suspended", true))
+	if err := s.SyncOrgs(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	calls := fakevault.CallsTo[vaultapi.ReconcileRequest](v, "orgs/reconcile")
+	if len(calls) != 2 || len(calls[0].Orgs) != 1 || calls[0].Orgs[0].ID != staffOrg ||
+		len(calls[1].Orgs) != 1 || calls[1].Orgs[0].ID != orgA {
+		t.Fatalf("unexpected snapshots: %+v", calls)
+	}
+}
+
+func TestSyncOrgsPinsFirstAcceptedStaffCell(t *testing.T) {
+	s, id, v := newSyncer(t)
+	ctx := context.Background()
+	id.orgs = []map[string]any{
+		orgInCell(staffOrg, "eu-west-2", 1, "active", false),
+		org(staffOrg, 2, "active", true),
+		orgInCell(staffOrg, "eu-west-2", 3, "active", true),
+	}
+	if err := s.SyncOrgs(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	calls := fakevault.CallsTo[vaultapi.ReconcileRequest](v, "orgs/reconcile")
+	if len(calls) != 1 || len(calls[0].Orgs) != 1 || calls[0].Orgs[0].Revision != 2 {
+		t.Fatalf("unexpected first page: %+v", calls)
+	}
+	if cell, known, err := s.State.KnownOrgCell(ctx, staffOrg); err != nil || !known || cell != "eu-west-1" {
+		t.Fatalf("remembered cell %q, known=%v, error=%v", cell, known, err)
+	}
+}
+
+func TestDrainCleanupRefusesPriorStaffPrefix(t *testing.T) {
+	s, _, v := newSyncer(t)
+	roots := []string{t.TempDir(), t.TempDir()}
+	s.Attachments, s.Sends = &s3clean.LocalFS{Root: roots[0]}, &s3clean.LocalFS{Root: roots[1]}
+	prefix := "cells/eu-west-1/tenants/" + staffOrg + "/"
+	for _, root := range roots {
+		if err := os.MkdirAll(filepath.Join(root, prefix), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, prefix, "keep"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v.Queue = []vaultapi.CleanupItem{
+		{ID: "old", TenantID: staffOrg, StorageKind: "tenant_prefix", ObjectKey: prefix},
+		{ID: "customer", TenantID: orgA, StorageKind: "tenant_prefix", ObjectKey: "cells/eu-west-1/tenants/" + orgA + "/"},
+		{ID: "file", TenantID: staffOrg, StorageKind: "attachment", ObjectKey: prefix + "attachments/c/a"},
+	}
+	if err := s.DrainCleanup(context.Background()); err == nil || len(v.Queue) != 1 || v.Failures["old"] == "" {
+		t.Fatalf("expected only the staff sweep to remain pending: %v, %+v", err, v.Queue)
+	}
+	for _, root := range roots {
+		if _, err := os.Stat(filepath.Join(root, prefix, "keep")); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -5,6 +5,7 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -1020,7 +1021,8 @@ func TestLivePostgres(t *testing.T) {
 		must(t, err)
 
 		body, _ := json.Marshal(map[string]any{"issuer": issuer, "subject": sub, "tenant_id": orgA, "revision": 1})
-		hdr := map[string]string{"Authorization": "Bearer " + internalToken, "Content-Type": "application/json"}
+		hdr := bearer(internalToken)
+		hdr["X-Ky-Staff-Org-ID"] = staffOrgID
 		done := make(chan resp, 1)
 		go func() {
 			r, err := callErr("POST", internalBase[r1]+"/internal/tenancy/v1/users/erase", hdr, body)
@@ -1312,4 +1314,80 @@ func TestLivePostgres(t *testing.T) {
 func callErrAttach(base, token, cipher string, size int64) (resp, error) {
 	body, _ := json.Marshal(map[string]any{"key": "2.a|b|c", "fileName": "2.f|g|h", "fileSize": size})
 	return callErr("POST", base+"/api/ciphers/"+cipher+"/attachment/v2", bearer(token), body)
+}
+
+// The worker can reach a different replica after its startup health check.
+func TestLiveHostedJourneyStaffBinding(t *testing.T) {
+	e := setup(t)
+	health := call(t, "GET", internalBase[r1]+"/internal/tenancy/v1/health", bearer(internalToken), nil)
+	if health.code != http.StatusOK {
+		t.Fatalf("health without binding: %d", health.code)
+	}
+
+	org := map[string]any{"id": orgA, "status": "active", "enabled": true, "home_region": cellA}
+	user := map[string]any{"issuer": issuer, "subject": "staff-binding-test", "tenant_id": orgA}
+	syncUser := map[string]any{
+		"issuer": issuer, "subject": "staff-binding-test", "tenant_id": orgA,
+		"event_type": "user.created", "active": true,
+	}
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{"POST", "orgs/reconcile", map[string]any{"orgs": []any{org}}},
+		{"POST", "users/logout", user},
+		{"POST", "users/sync", syncUser},
+		{"POST", "users/erase", user},
+		{"POST", "storage/prepare", map[string]any{}},
+		{"POST", "storage/apply", map[string]any{"sent_at": time.Now().Unix()}},
+		{"POST", "storage/repair-seq", map[string]any{"org_id": orgA, "next_seq": 100}},
+		{"POST", "tenants/" + orgA + "/purge/begin", nil},
+		{"GET", "cleanup/pending?limit=1", nil},
+		{"POST", "cleanup/complete", map[string]any{}},
+	} {
+		if tc.path == "cleanup/complete" {
+			id := e.str(t, "SELECT id FROM tenant_pending_deletions WHERE tenant_id = $1", orgA)
+			tc.body = map[string]any{"completed_ids": []string{id}}
+		}
+		var raw []byte
+		if tc.body != nil {
+			var err error
+			raw, err = json.Marshal(tc.body)
+			must(t, err)
+		}
+		for _, ids := range [][]string{nil, {orgA}, {staffOrgID, orgA}} {
+			req, err := http.NewRequest(tc.method, internalBase[r2]+"/internal/tenancy/v1/"+tc.path, bytes.NewReader(raw))
+			must(t, err)
+			req.Header.Set("Authorization", "Bearer "+internalToken)
+			req.Header.Set("Content-Type", "application/json")
+			for _, id := range ids {
+				req.Header.Add("X-Ky-Staff-Org-ID", id)
+			}
+			res, err := httpc.Do(req)
+			must(t, err)
+			res.Body.Close()
+			if res.StatusCode != http.StatusPreconditionFailed {
+				t.Errorf("%s with staff IDs %v: want 412, got %d", tc.path, ids, res.StatusCode)
+			}
+		}
+		if tc.path == "orgs/reconcile" {
+			if _, ok := e.tenant(t, orgA); ok {
+				t.Error("refused reconcile created a tenant")
+			}
+		}
+		if strings.HasSuffix(tc.path, "/purge/begin") {
+			if row, _ := e.tenant(t, orgA); row.Status != "active" {
+				t.Error("refused purge changed tenant status")
+			}
+		}
+		if tc.path == "cleanup/complete" && e.mustTenant(t, orgA).Status != "purge_pending" {
+			t.Error("refused cleanup finalized the purge")
+		}
+		if r := internal(t, r2, tc.method, tc.path, tc.body); r.code != http.StatusOK {
+			t.Fatalf("%s with matching staff ID: %d %s", tc.path, r.code, r.body)
+		}
+	}
+	if e.mustTenant(t, orgA).Status != "deleted" {
+		t.Error("matching cleanup did not finalize the customer purge")
+	}
 }

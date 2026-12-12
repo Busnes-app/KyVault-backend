@@ -33,6 +33,8 @@ type Syncer struct {
 	State     state.Store
 	// Cells is the set of home_region slugs this deployment serves (KY_CELLS).
 	Cells []string
+	// StaffOrgID is the required platform staff org ID (KY_STAFF_ORG_ID).
+	StaffOrgID string
 	// Issuer is the OIDC issuer; KyIdentity subjects are only unique within it.
 	Issuer string
 
@@ -70,6 +72,10 @@ func (s *Syncer) servesCell(cell string) bool {
 	return slices.Contains(s.Cells, cell)
 }
 
+func (s *Syncer) isStaffOrg(id string) bool {
+	return s.StaffOrgID != "" && id == s.StaffOrgID
+}
+
 func sameCellSet(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -88,6 +94,9 @@ func (s *Syncer) Reconcile(ctx context.Context, fromZero bool) error {
 	if err := config.ValidateCells(s.Cells); err != nil {
 		return fmt.Errorf("worker KY_CELLS invalid: %w", err)
 	}
+	if !config.IsValidTenantID(s.StaffOrgID) {
+		return errors.New("worker KY_STAFF_ORG_ID invalid")
+	}
 	h, err := s.Vault.Health(ctx)
 	if err != nil {
 		return err
@@ -97,6 +106,9 @@ func (s *Syncer) Reconcile(ctx context.Context, fromZero bool) error {
 	}
 	if !sameCellSet(s.Cells, h.Cells) {
 		return fmt.Errorf("worker KY_CELLS %v does not match vault cells %v", s.Cells, h.Cells)
+	}
+	if s.StaffOrgID != h.StaffOrgID {
+		return fmt.Errorf("worker KY_STAFF_ORG_ID %q does not match vault staff_org_id %q", s.StaffOrgID, h.StaffOrgID)
 	}
 	if err := s.SyncOrgs(ctx, fromZero); err != nil {
 		return fmt.Errorf("orgs: %w", err)
@@ -132,11 +144,25 @@ func (s *Syncer) SyncOrgs(ctx context.Context, fromZero bool) error {
 		// Filter to orgs served by this deployment plus previously-served orgs whose
 		// home_region mutated (so the vault executes C4 fencing without mutating home_region).
 		filtered := make([]suitedir.Org, 0, len(orgs))
+		// Remember foreign customer orgs for erasure routing, but never pin a rejected staff snapshot.
+		remember := orgs[:0]
+		var staffCell string
 		for _, o := range orgs {
 			knownCell, known, err := s.State.KnownOrgCell(ctx, o.ID)
 			if err != nil {
 				return fmt.Errorf("read known org cell for %s: %w", o.ID, err)
 			}
+			if s.isStaffOrg(o.ID) {
+				if known {
+					staffCell = knownCell
+				}
+				if o.Status != "active" || !o.Enabled || (staffCell != "" && staffCell != o.HomeRegion) {
+					s.log().Error("refusing inactive or moved snapshot for configured staff org", "revision", o.Revision)
+					continue
+				}
+				staffCell = o.HomeRegion
+			}
+			remember = append(remember, o)
 			if s.servesCell(o.HomeRegion) || (known && s.servesCell(knownCell)) {
 				filtered = append(filtered, o)
 			}
@@ -149,7 +175,7 @@ func (s *Syncer) SyncOrgs(ctx context.Context, fromZero bool) error {
 				return err
 			}
 		}
-		for _, o := range orgs {
+		for _, o := range remember {
 			if err := s.State.RememberOrgCell(ctx, o.ID, o.HomeRegion); err != nil {
 				return fmt.Errorf("remember org cell for %s: %w", o.ID, err)
 			}
@@ -181,6 +207,10 @@ func (s *Syncer) reconcile(ctx context.Context, orgs []suitedir.Org, touchAll bo
 		s.log().Info("vault fenced tenants", "tenant_ids", res.FencedTenantIDs)
 	}
 	for _, id := range res.PurgeRequiredTenantIDs {
+		if s.isStaffOrg(id) {
+			s.log().Error("refusing to begin purge for configured staff org", "tenant_id", id)
+			continue
+		}
 		p, err := s.Vault.BeginPurge(ctx, id)
 		if err != nil {
 			return fmt.Errorf("begin purge of %s: %w", id, err)
