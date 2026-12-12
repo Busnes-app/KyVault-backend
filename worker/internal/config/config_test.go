@@ -43,6 +43,27 @@ func TestDefaults(t *testing.T) {
 	if cfg.OrgPollInterval != 30*time.Second || cfg.ReconcileFromZero {
 		t.Fatalf("intervals: %+v", cfg)
 	}
+	if cfg.StaffOrgID != "" {
+		t.Fatalf("default StaffOrgID = %q, want empty", cfg.StaffOrgID)
+	}
+}
+
+func TestStaffOrgIDConfig(t *testing.T) {
+	setBase(t)
+	t.Setenv("KY_STAFF_ORG_ID", "00000000-0000-4000-8000-000000000001")
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StaffOrgID != "00000000-0000-4000-8000-000000000001" {
+		t.Fatalf("StaffOrgID = %q", cfg.StaffOrgID)
+	}
+	for _, bad := range []string{"../etc", "org/bad", "has space", strings.Repeat("a", 129)} {
+		t.Setenv("KY_STAFF_ORG_ID", bad)
+		if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KY_STAFF_ORG_ID") {
+			t.Fatalf("KY_STAFF_ORG_ID=%q accepted: %v", bad, err)
+		}
+	}
 }
 
 func TestS3RootsAndClamp(t *testing.T) {

@@ -123,6 +123,7 @@ fn health(_auth: InternalTenancyAuth) -> Json<Value> {
         "status": "ok",
         "multi_tenant": CONFIG.is_multi_tenant(),
         "cells": CONFIG.served_cells(),
+        "staff_org_id": CONFIG.staff_org_id().unwrap_or_default(),
     }))
 }
 
@@ -133,7 +134,9 @@ async fn reconcile_orgs(
     data: Json<ops::ReconcileRequest>,
 ) -> ApiResult<Json<ops::ReconcileResponse>> {
     let cells = CONFIG.served_cells();
-    let (resp, kicks) = conn.run(move |c| ops::reconcile_orgs(c, &data, &cells, now())).await?;
+    let staff_org_id = CONFIG.staff_org_id();
+    let (resp, kicks) =
+        conn.run(move |c| ops::reconcile_orgs(c, &data, &cells, staff_org_id.as_deref(), now())).await?;
     deliver(kicks);
     Ok(Json(resp))
 }
@@ -179,7 +182,9 @@ async fn purge_begin(_auth: InternalTenancyAuth, conn: DbConn, tenant_id: &str) 
     let tid = tenant_id.to_owned();
     let authority = CONFIG.sso_authority();
     let cells = CONFIG.served_cells();
-    let (resp, kicks) = conn.run(move |c| ops::purge_begin(c, &tid, &authority, &cells, now())).await?;
+    let staff_org_id = CONFIG.staff_org_id();
+    let (resp, kicks) =
+        conn.run(move |c| ops::purge_begin(c, &tid, &authority, &cells, staff_org_id.as_deref(), now())).await?;
     deliver(kicks);
     Ok(Json(resp))
 }

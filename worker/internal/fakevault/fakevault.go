@@ -32,6 +32,8 @@ type Vault struct {
 	Calls      []Call
 	// Cells is returned by health; defaults to ["eu-west-1"] when empty.
 	Cells []string
+	// StaffOrgID is returned by health.
+	StaffOrgID string
 	// PurgeRequired and RegionMismatch are returned by the next orgs/reconcile, then cleared.
 	PurgeRequired  []string
 	RegionMismatch []string
@@ -120,7 +122,7 @@ func (v *Vault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var out any
 	switch {
 	case path == "health":
-		out = vaultapi.Health{Status: "ok", MultiTenant: !v.SingleTenant, Cells: append([]string{}, v.Cells...)}
+		out = vaultapi.Health{Status: "ok", MultiTenant: !v.SingleTenant, Cells: append([]string{}, v.Cells...), StaffOrgID: v.StaffOrgID}
 	case path == "orgs/reconcile":
 		var req vaultapi.ReconcileRequest
 		_ = json.Unmarshal(body, &req)

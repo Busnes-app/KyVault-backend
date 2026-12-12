@@ -59,6 +59,7 @@ type Health struct {
 	Status      string   `json:"status"`
 	MultiTenant bool     `json:"multi_tenant"`
 	Cells       []string `json:"cells"`
+	StaffOrgID  string   `json:"staff_org_id,omitempty"`
 }
 
 type Org struct {

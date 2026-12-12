@@ -661,3 +661,47 @@ func TestReconcileRefusesSingleTenantVaultAndOrdersOrgsFirst(t *testing.T) {
 		t.Fatalf("order = %v", order)
 	}
 }
+
+// Staff org deleted/deletion_scheduled snapshots are not forwarded to reconcile,
+// BeginPurge is refused even if returned in PurgeRequiredTenantIDs, and Reconcile refuses
+// mismatched KY_STAFF_ORG_ID between worker and vault.
+func TestSyncOrgsAndReconcileRefuseStaffOrgPurge(t *testing.T) {
+	const staffOrg = "00000000-0000-4000-8000-000000000001"
+	s, id, v := newSyncer(t)
+	s.StaffOrgID = staffOrg
+	v.StaffOrgID = staffOrg
+
+	// 1. Reconcile rejects mismatched staff_org_id between worker and vault.
+	v.StaffOrgID = ""
+	if err := s.Reconcile(context.Background(), true); err == nil {
+		t.Fatal("Reconcile accepted mismatched staff_org_id")
+	}
+	v.StaffOrgID = staffOrg
+
+	// 2. SyncOrgs skips deleted and deletion_scheduled for the staff org while applying
+	//    customer orgs and refusing BeginPurge for the staff org even if the vault names it.
+	id.orgs = []map[string]any{
+		org(staffOrg, 1, "deleted", false),
+		org(staffOrg, 2, "deletion_scheduled", true),
+		org(orgA, 3, "deleted", false),
+	}
+	v.PurgeRequired = []string{staffOrg, orgA}
+	if err := s.SyncOrgs(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	reconciles := fakevault.CallsTo[vaultapi.ReconcileRequest](v, "orgs/reconcile")
+	for _, req := range reconciles {
+		for _, o := range req.Orgs {
+			if o.ID == staffOrg {
+				t.Fatalf("staff org deletion was forwarded to vault reconcile: %+v", o)
+			}
+		}
+	}
+	paths := v.Paths()
+	if slices.Contains(paths, "tenants/"+staffOrg+"/purge/begin") {
+		t.Fatalf("BeginPurge was called for staff org: paths=%v", paths)
+	}
+	if !slices.Contains(paths, "tenants/"+orgA+"/purge/begin") {
+		t.Fatalf("BeginPurge was not called for customer org %s: paths=%v", orgA, paths)
+	}
+}

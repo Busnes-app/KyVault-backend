@@ -24,8 +24,8 @@ use crate::{
     },
     error::Error,
     tenancy::{
-        attachment_object_key, canonical_issuer, format_oidc_identifier, is_cell_served, is_valid_cell_slug,
-        send_object_key, tenant_prefix_object_key,
+        TENANT_STATUS_DELETION_SCHEDULED, attachment_object_key, canonical_issuer, format_oidc_identifier,
+        is_cell_served, is_valid_cell_slug, is_valid_tenant_id, send_object_key, tenant_prefix_object_key,
     },
     util::get_uuid,
 };
@@ -84,6 +84,10 @@ fn cell_not_served_err() -> Error {
     Error::new_msg("Tenant belongs to a cell not served by this deployment").with_code(403)
 }
 
+fn is_staff_org(staff_org_id: Option<&str>, tenant_id: &str) -> bool {
+    staff_org_id.is_some_and(|s| !s.is_empty() && s == tenant_id)
+}
+
 fn ensure_served_cells_configured(served_cells: &[String]) -> OpResult<()> {
     if served_cells.is_empty() {
         return Err(cell_not_served_err());
@@ -104,9 +108,7 @@ fn ensure_tenant_cell_served(conn: &mut DbConnInner, tid: &str, served_cells: &[
 
 /// Tenant IDs become object-key prefixes: the worker's `safeTenant` pattern, so no `/` or `..` (L3).
 fn check_tenant_id(field: &str, value: &str) -> OpResult<()> {
-    let ok =
-        (1..=128).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if !ok {
+    if !is_valid_tenant_id(value) {
         return Err(bad_request(&format!("Invalid {field}")));
     }
     Ok(())
@@ -331,6 +333,7 @@ pub fn reconcile_orgs(
     conn: &mut DbConnInner,
     req: &ReconcileRequest,
     served_cells: &[String],
+    staff_org_id: Option<&str>,
     now: i64,
 ) -> OpResult<(ReconcileResponse, Kicks)> {
     ensure_served_cells_configured(served_cells)?;
@@ -390,9 +393,15 @@ pub fn reconcile_orgs(
                 return Err(cell_not_served_err());
             }
 
+            let is_staff = is_staff_org(staff_org_id, &org.id);
+            if is_staff && (org.status == STATUS_DELETED || org.status == TENANT_STATUS_DELETION_SCHEDULED) {
+                error!("Refusing {} transition for configured staff org {}", org.status, org.id);
+                continue;
+            }
+
             if let Some(t) = &existing {
                 if is_tombstoned(&t.status) {
-                    if t.status != STATUS_DELETED || t.erased_at.is_none() {
+                    if !is_staff && (t.status != STATUS_DELETED || t.erased_at.is_none()) {
                         resp.purge_required_tenant_ids.push(t.id.clone());
                     }
                     continue;
@@ -827,10 +836,15 @@ pub fn purge_begin(
     tenant_id: &str,
     sso_authority: &str,
     served_cells: &[String],
+    staff_org_id: Option<&str>,
     now: i64,
 ) -> OpResult<(PurgeResponse, Kicks)> {
     ensure_served_cells_configured(served_cells)?;
     check_tenant_id("tenant_id", tenant_id)?;
+    if is_staff_org(staff_org_id, tenant_id) {
+        error!("Refusing purge_begin for configured staff org {tenant_id}");
+        return Err(Error::new_msg("Staff organization cannot be purged").with_code(403));
+    }
     let now_dt = naive(now);
     conn.transaction(|conn| {
         let mut kicks = Kicks::default();
@@ -1749,6 +1763,7 @@ mod tests {
                 touch_all_active: touch,
             },
             &cells(),
+            None,
             now,
         )
         .unwrap()
@@ -1828,6 +1843,7 @@ mod tests {
                 touch_all_active: false,
             },
             &cells(),
+            None,
             NOW,
         )
         .unwrap_err();
@@ -1885,7 +1901,7 @@ mod tests {
                 orgs,
                 touch_all_active: false,
             };
-            assert!(reconcile_orgs(c, &req, &cells(), NOW).is_err());
+            assert!(reconcile_orgs(c, &req, &cells(), None, NOW).is_err());
         }
         assert_eq!(tenants::table.count().get_result::<i64>(c).unwrap(), 0);
     }
@@ -2133,7 +2149,7 @@ mod tests {
         // Cross-tenant member of ta's org is removed from that org only.
         member(c, "m-ub-oa", "ub", "oa");
 
-        let (r, kicks) = purge_begin(c, "ta", ISS, &cells(), NOW).unwrap();
+        let (r, kicks) = purge_begin(c, "ta", ISS, &cells(), None, NOW).unwrap();
         assert_eq!((r.status, r.pending_deletions), (STATUS_PURGE_PENDING, 3));
         assert_eq!(kicks.tenants, vec!["ta"]);
         let t = tenant(c, "ta");
@@ -2175,7 +2191,7 @@ mod tests {
         assert_eq!(stamp(c, "ub"), "stamp-ub");
 
         // Re-run is idempotent: no duplicate prefix sweep.
-        assert_eq!(purge_begin(c, "ta", ISS, &cells(), NOW).unwrap().0.pending_deletions, 3);
+        assert_eq!(purge_begin(c, "ta", ISS, &cells(), None, NOW).unwrap().0.pending_deletions, 3);
 
         let items = cleanup_pending(c, Some(2), &cells(), NOW).unwrap().items;
         assert_eq!(items.len(), 2);
@@ -2217,11 +2233,11 @@ mod tests {
         let t = tenant(c, "ta");
         assert_eq!((t.status.as_str(), t.erased_at), (STATUS_DELETED, Some(naive(NOW + 5))));
 
-        let r = purge_begin(c, "ta", ISS, &cells(), NOW).unwrap().0;
+        let r = purge_begin(c, "ta", ISS, &cells(), None, NOW).unwrap().0;
         assert_eq!((r.status, r.pending_deletions), (STATUS_DELETED, 0));
 
         // Unknown tenant is refused with 403 under C5 (never creates a phantom empty-cell row).
-        let err = purge_begin(c, "never-seen", ISS, &cells(), NOW).unwrap_err();
+        let err = purge_begin(c, "never-seen", ISS, &cells(), None, NOW).unwrap_err();
         assert_eq!(err.error_code(), 403);
         assert!(lock_tenant(c, "never-seen").unwrap().is_none());
 
@@ -2432,6 +2448,7 @@ mod tests {
                 touch_all_active: false,
             },
             &multi_cells,
+            None,
             NOW,
         )
         .unwrap();
@@ -2454,6 +2471,7 @@ mod tests {
                 touch_all_active: true,
             },
             &multi_cells,
+            None,
             NOW + 60,
         )
         .unwrap();
@@ -2482,6 +2500,7 @@ mod tests {
                 touch_all_active: true,
             },
             &multi_cells,
+            None,
             NOW + 120,
         )
         .unwrap();
@@ -2639,7 +2658,7 @@ mod tests {
         assert_eq!(tenant(c, "t1").status, STATUS_PURGE_PENDING);
 
         // The purge still runs, and only its cleanup finalizes the tenant.
-        purge_begin(c, "t1", ISS, &cells(), NOW).unwrap();
+        purge_begin(c, "t1", ISS, &cells(), None, NOW).unwrap();
         assert_eq!(users::table.filter(users::tenant_id.eq("t1")).count().get_result::<i64>(c).unwrap(), 0);
         let ids: Vec<String> =
             cleanup_pending(c, None, &cells(), NOW).unwrap().items.into_iter().map(|i| i.id).collect();
@@ -2876,6 +2895,7 @@ mod tests {
                     touch_all_active: false,
                 },
                 &served,
+                None,
                 NOW,
             )
             .unwrap_err()
@@ -2954,7 +2974,7 @@ mod tests {
         );
 
         // 5. purge_begin rejects foreign tenant.
-        assert_eq!(purge_begin(c, "foreign", ISS, &served, NOW).unwrap_err().error_code(), 403);
+        assert_eq!(purge_begin(c, "foreign", ISS, &served, None, NOW).unwrap_err().error_code(), 403);
 
         // 6. cleanup_pending hides foreign items; cleanup_complete rejects foreign item with 403.
         assert!(cleanup_pending(c, None, &served, NOW).unwrap().items.is_empty());
@@ -3041,6 +3061,7 @@ mod tests {
                 touch_all_active: false,
             },
             &multi,
+            None,
             NOW,
         )
         .unwrap();
@@ -3053,8 +3074,8 @@ mod tests {
         attachment(c, "a1", "c1", "t1");
         attachment(c, "a2", "c2", "t2");
 
-        purge_begin(c, "t1", ISS, &multi, NOW).unwrap();
-        purge_begin(c, "t2", ISS, &multi, NOW).unwrap();
+        purge_begin(c, "t1", ISS, &multi, None, NOW).unwrap();
+        purge_begin(c, "t2", ISS, &multi, None, NOW).unwrap();
 
         let mut keys: Vec<String> =
             cleanup_pending(c, None, &multi, NOW).unwrap().items.into_iter().map(|i| i.object_key).collect();
@@ -4545,5 +4566,98 @@ mod tests {
         assert!(object_path.exists());
         assert_eq!(tenant(&mut setup, "t1").storage_reserved_bytes, 0);
         assert_eq!(tenant_pending_deletions::table.count().get_result::<i64>(&mut setup).unwrap(), 0);
+    }
+
+    #[test]
+    fn staff_org_cannot_be_deleted_or_purged() {
+        const STAFF: &str = "00000000-0000-4000-8000-000000000001";
+        let c = &mut test_sqlite_conn();
+        let served = cells();
+
+        let (r, _) = reconcile_orgs(
+            c,
+            &ReconcileRequest {
+                orgs: vec![snap(STAFF, "active", true, 1), snap("cust", "active", true, 1)],
+                touch_all_active: false,
+            },
+            &served,
+            Some(STAFF),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(r.applied, 2);
+        user(c, "u-staff", STAFF, "sub-staff");
+        user(c, "u-cust", "cust", "sub-cust");
+
+        // Reconciling deleted/deletion_scheduled for the staff org is refused without
+        // mutating or fencing it, while customer org deletion still proceeds.
+        let (r, kicks) = reconcile_orgs(
+            c,
+            &ReconcileRequest {
+                orgs: vec![snap(STAFF, "deleted", false, 2), snap("cust", "deleted", false, 2)],
+                touch_all_active: false,
+            },
+            &served,
+            Some(STAFF),
+            NOW + 10,
+        )
+        .unwrap();
+        assert_eq!(r.applied, 1);
+        assert_eq!(r.purge_required_tenant_ids, vec!["cust"]);
+        assert_eq!(r.fenced_tenant_ids, vec!["cust"]);
+        assert_eq!(kicks.tenants, vec!["cust"]);
+        assert_eq!(tenant(c, STAFF).status, TENANT_STATUS_ACTIVE);
+        assert!(tenant(c, STAFF).app_enabled);
+        assert_eq!(stamp(c, "u-staff"), "stamp-u-staff");
+
+        let (r, _) = reconcile_orgs(
+            c,
+            &ReconcileRequest {
+                orgs: vec![snap(STAFF, TENANT_STATUS_DELETION_SCHEDULED, true, 3)],
+                touch_all_active: false,
+            },
+            &served,
+            Some(STAFF),
+            NOW + 20,
+        )
+        .unwrap();
+        assert_eq!(r.applied, 0);
+        assert!(r.purge_required_tenant_ids.is_empty());
+        assert_eq!(tenant(c, STAFF).status, TENANT_STATUS_ACTIVE);
+
+        // purge_begin for the staff org is refused with 403 and leaves all rows intact.
+        let err = purge_begin(c, STAFF, ISS, &served, Some(STAFF), NOW + 30).unwrap_err();
+        assert_eq!(err.error_code(), 403);
+        assert_eq!(tenant(c, STAFF).status, TENANT_STATUS_ACTIVE);
+        assert_eq!(users::table.filter(users::tenant_id.eq(STAFF)).count().get_result::<i64>(c).unwrap(), 1);
+        assert_eq!(
+            tenant_pending_deletions::table
+                .filter(tenant_pending_deletions::tenant_id.eq(STAFF))
+                .count()
+                .get_result::<i64>(c)
+                .unwrap(),
+            0
+        );
+
+        // Customer org purge still works.
+        let (pr, _) = purge_begin(c, "cust", ISS, &served, Some(STAFF), NOW + 30).unwrap();
+        assert_eq!(pr.status, STATUS_PURGE_PENDING);
+        assert_eq!(users::table.filter(users::tenant_id.eq("cust")).count().get_result::<i64>(c).unwrap(), 0);
+
+        // Even if a staff org row were already tombstoned in the DB, reconcile_orgs must not
+        // emit it in purge_required_tenant_ids.
+        diesel::update(tenants::table.find(STAFF)).set(tenants::status.eq(STATUS_PURGE_PENDING)).execute(c).unwrap();
+        let (r, _) = reconcile_orgs(
+            c,
+            &ReconcileRequest {
+                orgs: vec![snap(STAFF, "active", true, 4)],
+                touch_all_active: false,
+            },
+            &served,
+            Some(STAFF),
+            NOW + 40,
+        )
+        .unwrap();
+        assert!(r.purge_required_tenant_ids.is_empty());
     }
 }

@@ -78,6 +78,7 @@ func run(logger *slog.Logger) error {
 		Vault:              vault,
 		State:              st,
 		Cells:              cfg.Cells,
+		StaffOrgID:         cfg.StaffOrgID,
 		Issuer:             cfg.OIDCIssuer,
 		StorageWantBytes:   cfg.StorageWantBytes,
 		StorageRenewBefore: cfg.StorageRenewBefore,
