@@ -7,7 +7,7 @@ use std::{
 
 use diesel::{
     Connection, RunQueryDsl,
-    connection::SimpleConnection,
+    connection::{SimpleConnection, TransactionManager},
     r2d2::{CustomizeConnection, Pool, PooledConnection},
 };
 use rocket::{
@@ -320,6 +320,35 @@ impl DbConnType {
 }
 
 impl DbConn {
+    /// Takes ownership so cancellation drops the pooled connection rather than leaving an
+    /// open transaction accessible to its caller. Diesel discards connections with open transactions.
+    pub async fn write_transaction<T>(
+        self,
+        f: impl AsyncFnOnce(&DbConn) -> Result<T, Error>,
+    ) -> Result<(Self, T), Error> {
+        type Tx = <DbConnInner as Connection>::TransactionManager;
+        self.run(|conn| {
+            #[cfg(sqlite)]
+            #[allow(irrefutable_let_patterns, reason = "single-variant when only sqlite is compiled in")]
+            if let DbConnInner::Sqlite(sqlite) = conn {
+                return diesel::connection::AnsiTransactionManager::begin_transaction_sql(sqlite, "BEGIN IMMEDIATE");
+            }
+            Tx::begin_transaction(conn)
+        })
+        .await?;
+        let result = f(&self).await;
+        let commit = result.is_ok();
+        self.run(move |conn| {
+            if commit {
+                Tx::commit_transaction(conn)
+            } else {
+                Tx::rollback_transaction(conn)
+            }
+        })
+        .await?;
+        Ok((self, result?))
+    }
+
     pub async fn run<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut DbConnInner) -> R + Send,
@@ -535,6 +564,94 @@ pub fn test_sqlite_conn_at(url: &str) -> DbConnInner {
     conn.run_pending_migrations(sqlite_migrations::MIGRATIONS).expect("run sqlite migrations");
     diesel::sql_query("PRAGMA foreign_keys = ON").execute(&mut conn).expect("enable foreign keys");
     DbConnInner::Sqlite(conn)
+}
+
+/// A database for backend-generic tests: a file-backed SQLite (threads can share it) and, when
+/// `KY_TEST_POSTGRES_DSN` / `KY_TEST_MYSQL_DSN` are set, PostgreSQL and MySQL. CI sets both; a
+/// CI run (or `KY_TEST_REQUIRE_EXTERNAL_DB=1`) without them fails.
+#[cfg(all(test, any(sqlite, postgresql, mysql)))]
+#[derive(Clone)]
+pub enum TestDb {
+    #[cfg(sqlite)]
+    Sqlite(String),
+    #[cfg(postgresql)]
+    Postgresql(String),
+    #[cfg(mysql)]
+    Mysql(String),
+}
+
+#[cfg(all(test, any(sqlite, postgresql, mysql)))]
+impl TestDb {
+    pub fn all() -> Vec<Self> {
+        let mut dbs = Vec::new();
+        #[cfg(sqlite)]
+        {
+            // Migrate one template per test binary and copy it: migrating every test's file kept
+            // test threads busy long enough to reorder the CONFIG guard tests.
+            static TEMPLATE: OnceLock<std::path::PathBuf> = OnceLock::new();
+            let tmp =
+                |name: &str| std::env::temp_dir().join(format!("kyvault-{name}-{}.sqlite3", crate::util::get_uuid()));
+            let template = TEMPLATE.get_or_init(|| {
+                let path = tmp("template");
+                drop(test_sqlite_conn_at(&path.display().to_string()));
+                path
+            });
+            let path = tmp("test");
+            std::fs::copy(template, &path).expect("copy sqlite template");
+            dbs.push(Self::Sqlite(path.display().to_string()));
+        }
+        #[cfg(any(postgresql, mysql))]
+        let require_external =
+            std::env::var_os("CI").is_some() || std::env::var("KY_TEST_REQUIRE_EXTERNAL_DB").as_deref() == Ok("1");
+        #[cfg(postgresql)]
+        match std::env::var("KY_TEST_POSTGRES_DSN") {
+            Ok(dsn) => dbs.push(Self::Postgresql(dsn)),
+            Err(_) => assert!(!require_external, "CI must set KY_TEST_POSTGRES_DSN"),
+        }
+        #[cfg(mysql)]
+        match std::env::var("KY_TEST_MYSQL_DSN") {
+            Ok(dsn) => dbs.push(Self::Mysql(dsn)),
+            Err(_) => assert!(!require_external, "CI must set KY_TEST_MYSQL_DSN"),
+        }
+        dbs
+    }
+
+    pub fn open(&self) -> DbConnInner {
+        match self {
+            #[cfg(sqlite)]
+            Self::Sqlite(path) => test_sqlite_conn_at(path),
+            #[cfg(postgresql)]
+            Self::Postgresql(dsn) => {
+                use diesel_migrations::MigrationHarness;
+                static MIGRATED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+                let mut conn = diesel::pg::PgConnection::establish(dsn).expect("connect to KY_TEST_POSTGRES_DSN");
+                let mut migrated = MIGRATED.lock().unwrap();
+                if !*migrated {
+                    conn.run_pending_migrations(postgresql_migrations::MIGRATIONS).expect("run postgresql migrations");
+                    *migrated = true;
+                }
+                DbConnInner::Postgresql(conn)
+            }
+            #[cfg(mysql)]
+            Self::Mysql(dsn) => {
+                use diesel_migrations::MigrationHarness;
+                static MIGRATED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+                let mut conn = diesel::mysql::MysqlConnection::establish(dsn).expect("connect to KY_TEST_MYSQL_DSN");
+                let mut migrated = MIGRATED.lock().unwrap();
+                if !*migrated {
+                    diesel::sql_query("SET FOREIGN_KEY_CHECKS = 0")
+                        .execute(&mut conn)
+                        .expect("disable mysql foreign key checks");
+                    conn.run_pending_migrations(mysql_migrations::MIGRATIONS).expect("run mysql migrations");
+                    diesel::sql_query("SET FOREIGN_KEY_CHECKS = 1")
+                        .execute(&mut conn)
+                        .expect("enable mysql foreign key checks");
+                    *migrated = true;
+                }
+                DbConnInner::Mysql(conn)
+            }
+        }
+    }
 }
 
 /// Isolated PostgreSQL test schema with all migrations applied; dropped automatically on `Drop`.

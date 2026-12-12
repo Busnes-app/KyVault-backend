@@ -15,7 +15,7 @@ use crate::{
         ApiResult, EmptyResult, JsonResult,
         core::{
             accounts::{PreloginData, RegisterData, kdf_upgrade, prelogin, register},
-            log_user_event, step_up,
+            keyring, log_user_event, step_up,
             two_factor::{
                 authenticator, duo_oidc, email, enforce_2fa_policy, is_twofactor_provider_usable, webauthn, yubikey,
             },
@@ -50,6 +50,8 @@ pub fn routes() -> Vec<Route> {
         register_finish,
         prevalidate,
         authorize,
+        authorize_keyring,
+        keyring_step_up_script,
         oidcsignin,
         oidcsignin_error
     ]
@@ -166,7 +168,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
     match auth::refresh_tokens(ip, &refresh_token, data.client_id, conn).await {
         Err(err) => {
             err_json!(
-                json!({"error": "invalid_grant"}),
+                Device::refresh_error_body(&err),
                 format!("Unable to refresh login credentials: {}", err.message())
             )
         }
@@ -208,6 +210,11 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
     };
 
     let (sso_auth, user_infos) = sso::exchange_code(code, code_verifier, conn).await?;
+    let keyring_flow = if CONFIG.is_multi_tenant() {
+        keyring::check_handoff_claim(&sso_auth, &user_infos)?
+    } else {
+        None
+    };
 
     // KyIdentity's restricted export session: only for an existing vault, only while its org is
     // `deletion_scheduled`, and it reaches only the export route (`ExportHeaders`).
@@ -435,8 +442,21 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
     *user_id = Some(user.uuid.clone());
 
     // We passed 2FA get auth tokens
+    let keyring_binding = match keyring_flow {
+        Some(flow) => {
+            let has_wrap = user.keyring_wrap(conn).await.is_some();
+            Some(keyring::binding_for(&flow, has_wrap, &user_infos, export_only))
+        }
+        None => None,
+    };
     let loaded_token = device.rotate_refresh_token();
     let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
+    if let Some(binding) = keyring_binding {
+        let Some(sid) = auth_tokens.access_claims.sid.as_deref().filter(|s| !s.trim().is_empty()) else {
+            err_code!("Hosted session missing session identifier", 500)
+        };
+        binding.save(&device, sid, conn).await?;
+    }
 
     authenticated_response(&user, &mut device, auth_tokens, twofactor_token, &loaded_token, conn, ip).await
 }
@@ -1312,16 +1332,23 @@ fn prevalidate() -> JsonResult {
 
 const SSO_BINDING_COOKIE: &str = "VW_SSO_BINDING";
 
-type SignInReply = ApiResult<Either<Redirect, RawHtml<String>>>;
+type SignInReply = ApiResult<Either<Redirect, Either<RawHtml<String>, keyring::StepUpPage>>>;
 
 #[get("/connect/oidc-signin?<code>&<state>", rank = 1)]
 async fn oidcsignin(code: OIDCCode, state: String, cookies: &CookieJar<'_>, mut conn: DbConn) -> SignInReply {
     let decoded = sso::decode_state(&state)?;
     if step_up::is_step_up_state(&decoded) {
-        return Ok(Either::Right(step_up::callback(&decoded, Some(code.to_string()), cookies, &conn).await));
+        return Ok(Either::Right(Either::Left(
+            step_up::callback(&decoded, Some(code.to_string()), cookies, &conn).await,
+        )));
     }
-    oidcsignin_redirect(state, code, None, cookies, &mut conn).await.map(Either::Left)
+    oidcsignin_redirect(state, code, None, cookies, &mut conn).await.map(|r| match r {
+        Either::Left(redir) => Either::Left(redir),
+        Either::Right(page) => Either::Right(Either::Right(page)),
+    })
 }
+
+type SigninResult = ApiResult<Either<Redirect, keyring::StepUpPage>>;
 
 // Bitwarden client appear to only care for code and state
 // We save the error in the database and set the encoded state as the code to be able to retrieve them later on
@@ -1336,7 +1363,7 @@ async fn oidcsignin_error(
 ) -> SignInReply {
     let decoded = sso::decode_state(&state)?;
     if step_up::is_step_up_state(&decoded) {
-        return Ok(Either::Right(step_up::callback(&decoded, None, cookies, &conn).await));
+        return Ok(Either::Right(Either::Left(step_up::callback(&decoded, None, cookies, &conn).await)));
     }
     oidcsignin_redirect(
         state.clone(),
@@ -1349,7 +1376,10 @@ async fn oidcsignin_error(
         &mut conn,
     )
     .await
-    .map(Either::Left)
+    .map(|r| match r {
+        Either::Left(redir) => Either::Left(redir),
+        Either::Right(page) => Either::Right(Either::Right(page)),
+    })
 }
 
 // The state was encoded using Base64 to ensure no issue with providers.
@@ -1361,23 +1391,17 @@ async fn oidcsignin_redirect(
     error: Option<OIDCCodeResponseError>,
     cookies: &CookieJar<'_>,
     conn: &mut DbConn,
-) -> ApiResult<Redirect> {
+) -> SigninResult {
     let state = sso::decode_state(&base64_state)?;
+    if keyring::is_step_up_state(&state) {
+        let code = error.is_none().then_some(code);
+        return Ok(Either::Right(keyring::step_up_callback(state, code, cookies, conn).await));
+    }
 
     let Some(mut sso_auth) = SsoAuth::find(&state, conn).await else {
         err!(format!("Cannot retrieve sso_auth for {}", state.escape_debug()))
     };
-
-    // Browser-binding check
-    // The cookie was set on /connect/authorize and must come from the same browser that initiated the flow.
-    let cookie_value = cookies.get(SSO_BINDING_COOKIE).map(|c| c.value().to_owned());
-    let provided_hash = cookie_value.as_deref().map(|v| crypto::sha256_hex(v.as_bytes()));
-    match (sso_auth.binding_hash.as_deref(), provided_hash.as_deref()) {
-        (Some(expected), Some(actual)) if crypto::ct_eq(expected, actual) => {}
-        _ => err!(format!("SSO session binding mismatch for {}", state.escape_debug())),
-    }
-    cookies
-        .remove(Cookie::build(SSO_BINDING_COOKIE).path(format!("{}/identity/connect/", CONFIG.domain_path())).build());
+    check_binding_cookie(&sso_auth, cookies)?;
 
     sso_auth.code_response = Some(code.clone());
     sso_auth.code_response_error = error;
@@ -1394,10 +1418,44 @@ async fn oidcsignin_redirect(
         .append_pair("state", &state)
         .append_pair("scope", &AuthMethod::Sso.scope())
         .append_pair("iss", &CONFIG.domain());
+    // An explicit empty fragment replaces any `#kh=` the browser would carry over; only a `web`
+    // keyring sign-in, whose callback is our own connector page, may keep it.
+    if CONFIG.is_multi_tenant() {
+        keyring::seal_fragment(&mut url, &sso_auth);
+    }
 
     debug!("Redirection to {url}");
 
-    Ok(Redirect::temporary(String::from(url)))
+    Ok(Either::Left(Redirect::temporary(String::from(url))))
+}
+
+/// The cookie set when the flow started must come back from the same browser.
+pub(in crate::api) fn check_binding_cookie(sso_auth: &SsoAuth, cookies: &CookieJar<'_>) -> EmptyResult {
+    let cookie_value = cookies.get(SSO_BINDING_COOKIE).map(|c| c.value().to_owned());
+    let provided_hash = cookie_value.as_deref().map(|v| crypto::sha256_hex(v.as_bytes()));
+    match (sso_auth.binding_hash.as_deref(), provided_hash.as_deref()) {
+        (Some(expected), Some(actual)) if crypto::ct_eq(expected, actual) => {}
+        _ => err!(format!("SSO session binding mismatch for {}", sso_auth.state.escape_debug())),
+    }
+    cookies
+        .remove(Cookie::build(SSO_BINDING_COOKIE).path(format!("{}/identity/connect/", CONFIG.domain_path())).build());
+    Ok(())
+}
+
+/// Sets the browser-binding cookie and returns the hash stored on `sso_auth`.
+pub(in crate::api) fn set_binding_cookie(cookies: &CookieJar<'_>, https: bool) -> String {
+    let binding_token = data_encoding::BASE64URL_NOPAD.encode(&crypto::get_random_bytes::<32>());
+    let binding_hash = crypto::sha256_hex(binding_token.as_bytes());
+    cookies.add(
+        Cookie::build((SSO_BINDING_COOKIE, binding_token))
+            .path(format!("{}/identity/connect/", CONFIG.domain_path()))
+            .max_age(time::Duration::seconds(sso::SSO_AUTH_EXPIRATION.num_seconds()))
+            .same_site(SameSite::Lax) // Lax is needed because the IdP runs on a different FQDN
+            .http_only(true)
+            .secure(https)
+            .build(),
+    );
+    binding_hash
 }
 
 #[derive(Debug, Clone, Default, FromForm)]
@@ -1422,6 +1480,9 @@ struct AuthorizeData {
     #[allow(unused)]
     #[field(name = uncased("ssoToken"))]
     sso_token: Option<String>,
+    /// Hosted keyring start only (`POST /connect/authorize/keyring`).
+    keyring_pk: Option<String>,
+    fresh: Option<String>,
 }
 
 // The `redirect_uri` will change depending of the client (web, android, ios ..)
@@ -1433,30 +1494,62 @@ async fn authorize(data: AuthorizeData, cookies: &CookieJar<'_>, secure: Secure,
         state,
         code_challenge,
         code_challenge_method,
+        keyring_pk,
         ..
     } = data;
 
     if code_challenge_method != "S256" {
         err!("Unsupported code challenge method");
     }
+    // Hosted: keyring flows start by POST only, so `keyring_pk` never reaches an access log; the
+    // step-up prefix belongs to the server's own flows.
+    if CONFIG.is_multi_tenant() && (keyring_pk.is_some() || keyring::is_step_up_state(&state)) {
+        err_code!("Unsupported authorize request", 400);
+    }
 
     // Generate browser-binding token. Stored hashed in DB; raw value handed to the browser as a cookie.
     // Validated on /connect/oidc-signin
-    let binding_token = data_encoding::BASE64URL_NOPAD.encode(&crypto::get_random_bytes::<32>());
-    let binding_hash = crypto::sha256_hex(binding_token.as_bytes());
-
+    let binding_hash = set_binding_cookie(cookies, secure.https);
     let auth_url =
-        sso::authorize_url(state, code_challenge, &client_id, &redirect_uri, Some(binding_hash), conn).await?;
-
-    cookies.add(
-        Cookie::build((SSO_BINDING_COOKIE, binding_token))
-            .path(format!("{}/identity/connect/", CONFIG.domain_path()))
-            .max_age(time::Duration::seconds(sso::SSO_AUTH_EXPIRATION.num_seconds()))
-            .same_site(SameSite::Lax) // Lax is needed because the IdP runs on a different FQDN
-            .http_only(true)
-            .secure(secure.https)
-            .build(),
-    );
+        sso::authorize_url(state, code_challenge, &client_id, &redirect_uri, Some(binding_hash), None, conn).await?;
 
     Ok(Redirect::temporary(String::from(auth_url)))
+}
+
+/// Hosted keyring sign-in start (`web` only: its callback is the same-origin connector page, so
+/// KyIdentity's `#kh=` fragment never follows a custom scheme or localhost).
+#[post("/connect/authorize/keyring", data = "<data>")]
+async fn authorize_keyring(
+    _hosted: keyring::Hosted,
+    data: Form<AuthorizeData>,
+    cookies: &CookieJar<'_>,
+    secure: Secure,
+    conn: DbConn,
+) -> JsonResult {
+    let data = data.into_inner();
+    let keyring_pk = keyring::check_keyring_start(
+        &data.client_id,
+        &data.code_challenge_method,
+        &data.state,
+        data.keyring_pk.as_deref(),
+    )?;
+    let fresh = data.fresh.as_deref() == Some("1");
+    let binding_hash = set_binding_cookie(cookies, secure.https);
+    let url = sso::authorize_url(
+        data.state,
+        data.code_challenge,
+        &data.client_id,
+        &data.redirect_uri,
+        Some(binding_hash),
+        Some((keyring_pk, fresh)),
+        conn,
+    )
+    .await?;
+    Ok(Json(json!({ "url": url.to_string() })))
+}
+
+/// The step-up result page's script: tells the opener whether KyIdentity confirmed the user.
+#[get("/connect/keyring-step-up.js")]
+fn keyring_step_up_script(_hosted: keyring::Hosted) -> (rocket::http::ContentType, &'static str) {
+    (rocket::http::ContentType::JavaScript, keyring::STEP_UP_SCRIPT)
 }

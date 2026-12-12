@@ -221,6 +221,7 @@ func (e *env) accessToken(t *testing.T, u vaultUser) string {
 		"sstamp": e.str(t, "SELECT security_stamp FROM users WHERE uuid = $1", u.uuid),
 		"device": u.device(), "devicetype": "Linux", "client_id": "web",
 		"scope": []string{"api", "offline_access"}, "amr": []string{"Application"}, "tid": u.tenant,
+		"sid": "sid-" + u.uuid,
 	})
 }
 
@@ -233,7 +234,7 @@ func (e *env) refreshToken(u vaultUser, deviceToken string) string {
 	e.kyid.mu.Unlock()
 	now := time.Now().Unix()
 	return signRS256(e.vaultKey, map[string]any{"alg": "RS256", "typ": "JWT"}, map[string]any{
-		"nbf": now - 5, "exp": now + 28800, "abs_exp": now + 86400,
+		"nbf": now - 5, "exp": now + 28800, "abs_exp": now + 86400, "sid": "sid-" + u.uuid,
 		"iss": domain + "|login", "sub": "sso",
 		"device_token": deviceToken, "token": map[string]any{"Refresh": idpRT}, "tid": u.tenant,
 	})
@@ -342,6 +343,18 @@ type kyid struct {
 	codes     map[string]oidcGrant      // authorization code -> grant
 	access    map[string]map[string]any // access token -> userinfo claims
 	refreshes map[string]map[string]any // refresh token -> userinfo claims
+	// browserBase, when set, is the authorize endpoint's origin in discovery: a browser that
+	// cannot resolve kyidHost (the iOS Simulator) reaches KyIdentity there.
+	browserBase string
+}
+
+func (k *kyid) authorizeBase() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.browserBase != "" {
+		return k.browserBase
+	}
+	return issuer
 }
 
 func (k *kyid) setOrg(id, status string, enabled bool, region string) {
@@ -524,7 +537,7 @@ func tlsFiles(t *testing.T, dir string) (caFile string, cert tls.Certificate) {
 	leafTpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "127.0.0.1"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
-		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, DNSNames: []string{kyidHost}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, DNSNames: []string{kyidHost, "localhost"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		KeyUsage: x509.KeyUsageDigitalSignature,
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTpl, ca, &leafKey.PublicKey, caKey)
@@ -533,6 +546,17 @@ func tlsFiles(t *testing.T, dir string) (caFile string, cert tls.Certificate) {
 	}
 	caFile = filepath.Join(dir, "ca.pem")
 	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The leaf as PEM too, for a replica that serves TLS itself (the stock-iOS gate).
+	leafKeyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "leaf.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "leaf-key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: leafKeyDER}), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return caFile, tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}
@@ -774,7 +798,14 @@ func startReplica(t *testing.T, name, dataDir string, envs []string) {
 	for _, e := range envs {
 		args = append(args, "-e", e)
 	}
-	args = append(args, rustImage, "/target/debug/vaultwarden")
+	// KYVAULT_E2E_BIN pins one built binary: the shared target volume can be rebuilt from
+	// another branch while a long run (the stock-iOS gate) is still going.
+	bin := "/target/debug/vaultwarden"
+	if b := os.Getenv("KYVAULT_E2E_BIN"); b != "" {
+		args = append(args, "-v", b+":/vaultwarden:ro")
+		bin = "/vaultwarden"
+	}
+	args = append(args, rustImage, bin)
 	run(t, "docker", args...)
 }
 

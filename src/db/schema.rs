@@ -243,6 +243,14 @@ table! {
 }
 
 table! {
+    user_keyrings (user_uuid) {
+        user_uuid -> Text,
+        keyring_user_key -> Text,
+        key_version -> Integer,
+    }
+}
+
+table! {
     users_collections (user_uuid, collection_uuid) {
         user_uuid -> Text,
         collection_uuid -> Text,
@@ -289,6 +297,49 @@ table! {
         created_at -> Timestamp,
         updated_at -> Timestamp,
         binding_hash -> Nullable<Text>,
+        keyring_pk -> Nullable<Text>,
+    }
+}
+
+table! {
+    sso_keyring_bindings (device_uuid, user_uuid) {
+        device_uuid -> Text,
+        user_uuid -> Text,
+        session_id -> Text,
+        binding -> Text,
+        delivered -> Bool,
+        expires_at -> Timestamp,
+    }
+}
+
+table! {
+    sso_key_setup (device_uuid, user_uuid) {
+        device_uuid -> Text,
+        user_uuid -> Text,
+        session_id -> Text,
+        expires_at -> Timestamp,
+    }
+}
+
+table! {
+    sso_stepup (device_uuid, user_uuid) {
+        device_uuid -> Text,
+        user_uuid -> Text,
+        session_id -> Text,
+        state -> Text,
+        verifier -> Text,
+        verified -> Bool,
+        created_at -> Timestamp,
+        expires_at -> Timestamp,
+    }
+}
+
+table! {
+    device_revocations (refresh_token_hash) {
+        refresh_token_hash -> Text,
+        user_uuid -> Nullable<Text>,
+        revoked_at -> Timestamp,
+        expires_at -> Timestamp,
     }
 }
 
@@ -496,6 +547,7 @@ allow_tables_to_appear_in_same_query!(
     organizations,
     sends,
     sso_users,
+    user_keyrings,
     tenants,
     tenant_erased_subjects,
     tenant_pending_deletions,

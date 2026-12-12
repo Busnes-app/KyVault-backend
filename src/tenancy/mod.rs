@@ -149,7 +149,7 @@ pub const TENANT_STATUS_DELETION_SCHEDULED: &str = "deletion_scheduled";
 
 /// The tenant check, ordinary or (`export`) for an `export_only` session: then the org must be
 /// `deletion_scheduled` (never active, suspended or deleted), and still app-enabled, served and fresh.
-fn check_tenant_for_cells(
+pub(crate) fn check_tenant_for_cells(
     tenant: &Tenant,
     served_cells: &[String],
     now_ts: i64,

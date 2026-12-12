@@ -11,15 +11,16 @@ use crate::{
     db::{
         DbConnInner,
         models::{
-            Device, TENANT_STATUS_ACTIVE, Tenant, TenantErasedSubject, TenantPendingDeletion, UserId, committed_bytes,
-            lock_subject, lock_tenant, mark_storage_dirty, release_pending_reservations,
+            Device, TENANT_STATUS_ACTIVE, Tenant, TenantErasedSubject, TenantPendingDeletion, Tombstones, UserId,
+            committed_bytes, delete_devices_with_tombstones, lock_subject, lock_tenant, mark_storage_dirty,
+            release_pending_reservations,
         },
         schema::{
             archives, attachments, auth_requests, cipher_revisions, ciphers, ciphers_collections, collections,
             collections_groups, devices, emergency_access, event, favorites, folders, folders_ciphers, groups,
             groups_users, org_policies, organization_api_key, organizations, sends, sso_users, tenant_erased_subjects,
-            tenant_pending_deletions, tenant_recovery_bundles, tenants, twofactor, twofactor_incomplete, users,
-            users_collections, users_organizations,
+            tenant_pending_deletions, tenant_recovery_bundles, tenants, twofactor, twofactor_incomplete, user_keyrings,
+            users, users_collections, users_organizations,
         },
     },
     error::Error,
@@ -793,7 +794,7 @@ fn erase_personal_data(
         users::table.find(uid).select(users::uuid).for_update().first::<String>(pg).optional()?;
     }
 
-    diesel::delete(devices::table.filter(devices::user_uuid.eq(uid))).execute(conn)?;
+    delete_devices_with_tombstones(conn, &[uid.to_owned()], Tombstones::Anonymous, now)?;
     diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(uid))).execute(conn)?;
     diesel::delete(twofactor_incomplete::table.filter(twofactor_incomplete::user_uuid.eq(uid))).execute(conn)?;
     diesel::delete(auth_requests::table.filter(auth_requests::user_uuid.eq(uid))).execute(conn)?;
@@ -809,6 +810,7 @@ fn erase_personal_data(
     diesel::delete(users_collections::table.filter(users_collections::user_uuid.eq(uid))).execute(conn)?;
     diesel::delete(users_organizations::table.filter(users_organizations::user_uuid.eq(uid))).execute(conn)?;
     diesel::delete(event::table.filter(event::user_uuid.eq(uid).or(event::act_user_uuid.eq(uid)))).execute(conn)?;
+    diesel::delete(user_keyrings::table.find(uid)).execute(conn)?;
     diesel::delete(users::table.find(uid)).execute(conn)?;
     Ok(queued)
 }
@@ -1041,7 +1043,8 @@ fn purge_tenant_rows(
             .load::<String>(pg)?;
     }
     diesel::delete(folders::table.filter(folders::user_uuid.eq_any(u()))).execute(conn)?;
-    diesel::delete(devices::table.filter(devices::user_uuid.eq_any(u()))).execute(conn)?;
+    let tenant_users: Vec<String> = u().load(conn)?;
+    delete_devices_with_tombstones(conn, &tenant_users, Tombstones::Anonymous, now)?;
     diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq_any(u()))).execute(conn)?;
     diesel::delete(twofactor_incomplete::table.filter(twofactor_incomplete::user_uuid.eq_any(u()))).execute(conn)?;
     diesel::delete(
@@ -1056,6 +1059,7 @@ fn purge_tenant_rows(
     .execute(conn)?;
     diesel::delete(sso_users::table.filter(sso_users::user_uuid.eq_any(u()).or(sso_users::tenant_id.eq(tid))))
         .execute(conn)?;
+    diesel::delete(user_keyrings::table.filter(user_keyrings::user_uuid.eq_any(u()))).execute(conn)?;
     diesel::delete(users::table.filter(users::tenant_id.eq(tid))).execute(conn)?;
     diesel::delete(organizations::table.filter(organizations::tenant_id.eq(tid))).execute(conn)?;
     Ok(())
@@ -4545,5 +4549,298 @@ mod tests {
         assert!(object_path.exists());
         assert_eq!(tenant(&mut setup, "t1").storage_reserved_bytes, 0);
         assert_eq!(tenant_pending_deletions::table.count().get_result::<i64>(&mut setup).unwrap(), 0);
+    }
+}
+
+/// Spec test 20 on SQLite and, where CI provides them, PostgreSQL and MySQL.
+#[cfg(all(test, any(sqlite, postgresql, mysql)))]
+mod tombstone_tests {
+    use super::*;
+    use crate::{
+        api::core::keyring::db_tests::{CELL, tenant, user},
+        auth::{AuthMethod, RefreshJwtClaims, encode_jwt, init_test_keys},
+        crypto::sha256_hex,
+        db::{TestDb, models::Device, schema::device_revocations},
+    };
+    use serde_json::{Value, json};
+
+    const ISS: &str = "https://id.example.test";
+    const VAULT_ISS: &str = "https://vault.example.test|login";
+
+    fn claims(device: &str, uid: &str, tid: &str) -> RefreshJwtClaims {
+        let now = chrono::Utc::now().timestamp();
+        RefreshJwtClaims {
+            nbf: now,
+            exp: now + 3600,
+            iss: VAULT_ISS.to_owned(),
+            sub: AuthMethod::Sso,
+            device_token: format!("rt-{device}-{uid}"),
+            token: None,
+            tid: Some(tid.to_owned()),
+            export_only: None,
+            abs_exp: Some(now + 86_400),
+            sid: Some(format!("sid-{device}")),
+        }
+    }
+
+    /// A refresh JWT Vault signed for the device (test keys, no CONFIG).
+    fn signed(device: &str, uid: &str, tid: &str) -> String {
+        init_test_keys();
+        encode_jwt(&claims(device, uid, tid))
+    }
+
+    /// The refresh grant's own path up to the device, then the token endpoint's error body.
+    fn grant(c: &mut DbConnInner, token: &str, hosted: bool) -> Result<(), Value> {
+        let now = chrono::Utc::now();
+        let cells = vec![CELL.to_owned()];
+        Device::refresh_tx(
+            c,
+            token,
+            VAULT_ISS,
+            [127, 0, 0, 1].into(),
+            now.naive_utc(),
+            hosted,
+            &cells,
+            now.timestamp(),
+            600,
+        )
+        .map(drop)
+        .map_err(|e| Device::refresh_error_body(&e))
+    }
+
+    fn revoked() -> Result<(), Value> {
+        Err(json!({"error": "invalid_grant", "ky_error": "device_revoked"}))
+    }
+
+    fn link(c: &mut DbConnInner, uid: &str, tid: &str) -> String {
+        let subject = format!("sub-{uid}");
+        diesel::insert_into(sso_users::table)
+            .values((
+                sso_users::user_uuid.eq(uid),
+                sso_users::identifier.eq(format_oidc_identifier(ISS, &subject)),
+                sso_users::tenant_id.eq(tid),
+            ))
+            .execute(c)
+            .unwrap();
+        subject
+    }
+
+    /// The tombstone each deleted device's refresh token answers with (`device_revoked`, V5).
+    fn tombstone(c: &mut DbConnInner, device: &str, uid: &str) -> Option<Option<String>> {
+        device_revocations::table
+            .find(sha256_hex(format!("rt-{device}-{uid}").as_bytes()))
+            .select(device_revocations::user_uuid)
+            .first(c)
+            .optional()
+            .unwrap()
+    }
+
+    fn devices_of(c: &mut DbConnInner, uid: &str) -> i64 {
+        devices::table.filter(devices::user_uuid.eq(uid)).count().get_result(c).unwrap()
+    }
+
+    #[test]
+    fn erasure_and_purge_tombstone_every_device_in_the_same_commit() {
+        for db in TestDb::all() {
+            let c = &mut db.open();
+            let (cells, now) = (vec![CELL.to_owned()], chrono::Utc::now().timestamp());
+            let ids = || [get_uuid(), get_uuid()];
+
+            let tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let erased_devices = ids();
+            let erased = user(c, &tid, &[&erased_devices[0], &erased_devices[1]]);
+            let subject = link(c, &erased, &tid);
+            let req = EraseRequest {
+                issuer: ISS.to_owned(),
+                subject,
+                tenant_id: Some(tid.clone()),
+                revision: 1,
+            };
+            erase_user(c, &req, &cells, now).unwrap();
+            for d in &erased_devices {
+                assert_eq!(tombstone(c, d, &erased), Some(None), "erasure keeps no user link");
+                assert_eq!(grant(c, &signed(d, &erased, &tid), true), revoked(), "erased device: V5");
+            }
+            assert_eq!(devices_of(c, &erased), 0);
+
+            let purged_tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let mut purged = Vec::new();
+            for _ in 0..2 {
+                let devs = ids();
+                let uid = user(c, &purged_tid, &[&devs[0], &devs[1]]);
+                link(c, &uid, &purged_tid);
+                purged.push((uid, devs));
+            }
+            purge_begin(c, &purged_tid, ISS, &cells, now).unwrap();
+            for (uid, devs) in &purged {
+                for d in devs {
+                    assert_eq!(tombstone(c, d, uid), Some(None), "purge keeps no user link");
+                    assert_eq!(grant(c, &signed(d, uid, &purged_tid), true), revoked(), "purged device: V5");
+                }
+                assert_eq!(devices_of(c, uid), 0);
+            }
+
+            // One commit: a fault after the delete rolls back the tombstones and the delete alike.
+            let devs = ids();
+            let uid = user(c, &tid, &[&devs[0], &devs[1]]);
+            let failed: QueryResult<()> = c.transaction(|c| {
+                delete_devices_with_tombstones(c, &[uid.clone()], Tombstones::KeepUser, naive(now))?;
+                Err(diesel::result::Error::RollbackTransaction)
+            });
+            assert!(failed.is_err());
+            assert_eq!((devices_of(c, &uid), tombstone(c, &devs[0], &uid)), (2, None));
+            // Log out of every session: the tombstone names the user.
+            c.transaction(|c| delete_devices_with_tombstones(c, &[uid.clone()], Tombstones::KeepUser, naive(now)))
+                .unwrap();
+            assert_eq!(tombstone(c, &devs[1], &uid), Some(Some(uid.clone())));
+        }
+    }
+
+    /// §7.6 V5: only a verified refresh JWT for a removed device answers `device_revoked`.
+    #[test]
+    fn refresh_answers_device_revoked_only_for_a_verified_removed_device() {
+        for db in TestDb::all() {
+            let c = &mut db.open();
+            let tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let devs = [get_uuid(), get_uuid()];
+            let uid = user(c, &tid, &[&devs[0], &devs[1]]);
+            // Store devs[0] in #33's hashed refresh_token format while devs[1] stays legacy plaintext,
+            // proving delete_devices_with_tombstones never double-hashes stored refresh tokens.
+            diesel::update(devices::table.filter(devices::uuid.eq(&devs[0])).filter(devices::user_uuid.eq(&uid)))
+                .set(devices::refresh_token.eq(crate::crypto::hash_token(&format!("rt-{}-{uid}", devs[0]))))
+                .execute(c)
+                .unwrap();
+            let plain = Err(json!({"error": "invalid_grant"}));
+            assert_eq!(grant(c, &signed("never-existed", &uid, &tid), true), plain, "unknown token");
+
+            // `delete_all_by_user` in hosted mode (log out of every session, admin deauthorise).
+            c.transaction(|c| {
+                delete_devices_with_tombstones(c, &[uid.clone()], Tombstones::KeepUser, chrono::Utc::now().naive_utc())
+            })
+            .unwrap();
+            let token = signed(&devs[0], &uid, &tid);
+            assert_eq!(grant(c, &token, true), revoked(), "hashed device token: V5");
+            assert_eq!(grant(c, &signed(&devs[1], &uid, &tid), true), revoked(), "legacy plaintext device token: V5");
+            assert_eq!(grant(c, &token, false), plain, "single-tenant answers as before");
+
+            // Signature first: a forged or unsigned token for a removed device learns nothing.
+            let other = openssl::rsa::Rsa::generate(2048).unwrap().private_key_to_pem().unwrap();
+            let forged = jsonwebtoken::encode(
+                &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+                &claims(&devs[1], &uid, &tid),
+                &jsonwebtoken::EncodingKey::from_rsa_pem(&other).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(grant(c, &forged, true), plain, "forged");
+            let payload = forged.split('.').nth(1).unwrap();
+            assert_eq!(grant(c, &format!("eyJhbGciOiJub25lIn0.{payload}."), true), plain, "unsigned");
+
+            // An expired tombstone answers as an unknown token.
+            diesel::update(device_revocations::table.find(sha256_hex(format!("rt-{}-{uid}", devs[0]).as_bytes())))
+                .set(device_revocations::expires_at.eq(chrono::Utc::now().naive_utc() - chrono::TimeDelta::seconds(1)))
+                .execute(c)
+                .unwrap();
+            assert_eq!(grant(c, &token, true), plain, "expired tombstone");
+        }
+    }
+
+    /// Hosted `Device::refresh_tx` enforces #35's strict idle, `abs_exp`, and SSO-only ceilings
+    /// before touching the device or consulting V5 tombstones; single-tenant stays unchanged.
+    #[test]
+    fn hosted_refresh_tx_enforces_abs_exp_and_idle_ceilings() {
+        init_test_keys();
+        let plain = Err(json!({"error": "invalid_grant"}));
+        for db in TestDb::all() {
+            let c = &mut db.open();
+            let tid = tenant(c, TENANT_STATUS_ACTIVE);
+            let dev = get_uuid();
+            let uid = user(c, &tid, &[&dev]);
+            let now_ts = chrono::Utc::now().timestamp();
+            let now_dt = naive(now_ts);
+            let cells = vec![CELL.to_owned()];
+            let mk = |exp: i64, abs_exp: Option<i64>, sid: Option<&str>, sub: AuthMethod| RefreshJwtClaims {
+                nbf: now_ts,
+                exp,
+                iss: VAULT_ISS.to_owned(),
+                sub,
+                device_token: format!("rt-{dev}-{uid}"),
+                token: None,
+                tid: Some(tid.clone()),
+                export_only: None,
+                abs_exp,
+                sid: sid.map(str::to_owned),
+            };
+
+            let run = |c: &mut DbConnInner, cl: &RefreshJwtClaims, hosted: bool| -> Result<(), Value> {
+                let tok = encode_jwt(cl);
+                Device::refresh_tx(c, &tok, VAULT_ISS, [127, 0, 0, 1].into(), now_dt, hosted, &cells, now_ts, 600)
+                    .map(drop)
+                    .map_err(|e| Device::refresh_error_body(&e))
+            };
+
+            let old_ts = naive(now_ts - 600);
+            diesel::update(devices::table.filter(devices::uuid.eq(&dev)).filter(devices::user_uuid.eq(&uid)))
+                .set(devices::updated_at.eq(old_ts))
+                .execute(c)
+                .unwrap();
+
+            // Missing abs_exp, abs_exp at boundary, idle exp at boundary (inside JWT 60s leeway),
+            // and non-SSO sub are all refused in hosted mode without touching devices.updated_at.
+            let valid = mk(now_ts + 3600, Some(now_ts + 86_400), Some("sid-1"), AuthMethod::Sso);
+            let missing_abs = mk(now_ts + 3600, None, Some("sid-1"), AuthMethod::Sso);
+            let missing_sid = mk(now_ts + 3600, Some(now_ts + 86_400), None, AuthMethod::Sso);
+            let abs_expired = mk(now_ts + 3600, Some(now_ts), Some("sid-1"), AuthMethod::Sso);
+            let idle_expired = mk(now_ts, Some(now_ts + 86_400), Some("sid-1"), AuthMethod::Sso);
+            let non_sso = mk(now_ts + 3600, Some(now_ts + 86_400), Some("sid-1"), AuthMethod::Password);
+            for (label, cl) in [
+                ("missing abs_exp", &missing_abs),
+                ("missing sid", &missing_sid),
+                ("abs_exp boundary", &abs_expired),
+                ("idle exp boundary", &idle_expired),
+                ("non-SSO sub", &non_sso),
+            ] {
+                assert_eq!(run(c, cl, true), plain, "hosted {label} must fail closed");
+                let updated: NaiveDateTime = devices::table
+                    .filter(devices::uuid.eq(&dev))
+                    .filter(devices::user_uuid.eq(&uid))
+                    .select(devices::updated_at)
+                    .first(c)
+                    .unwrap();
+                assert_eq!(updated, old_ts, "hosted {label} must not touch devices.updated_at");
+            }
+
+            // Valid hosted SSO refresh with live idle & abs_exp succeeds and updates the device.
+            assert_eq!(run(c, &valid, true), Ok(()), "valid hosted refresh succeeds");
+            // Single-tenant stays byte-identical: abs_exp: None and sid: None are accepted.
+            assert_eq!(run(c, &missing_abs, false), Ok(()), "single-tenant accepts abs_exp: None");
+            assert_eq!(run(c, &missing_sid, false), Ok(()), "single-tenant accepts sid: None");
+
+            // After removing the device with a tombstone, a token past ceiling stays plain
+            // invalid_grant while a live-window token still reports V5 device_revoked.
+            c.transaction(|c| delete_devices_with_tombstones(c, &[uid.clone()], Tombstones::KeepUser, now_dt)).unwrap();
+            assert_eq!(run(c, &missing_abs, true), plain, "tombstoned without abs_exp fails closed");
+            assert_eq!(run(c, &missing_sid, true), plain, "tombstoned without sid fails closed");
+            assert_eq!(run(c, &abs_expired, true), plain, "tombstoned past abs_exp fails closed");
+            assert_eq!(run(c, &valid, true), revoked(), "tombstoned within window keeps V5 device_revoked");
+        }
+    }
+
+    #[test]
+    fn no_device_delete_bypasses_the_tombstones() {
+        fn scan(dir: &std::path::Path, hits: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, hits);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && std::fs::read_to_string(&path).unwrap().contains(concat!("diesel::delete(", "devices::table"))
+                {
+                    hits.push(path.display().to_string());
+                }
+            }
+        }
+        let mut hits = Vec::new();
+        scan(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut hits);
+        assert!(hits.is_empty(), "delete devices only through delete_devices_with_tombstones: {hits:?}");
     }
 }

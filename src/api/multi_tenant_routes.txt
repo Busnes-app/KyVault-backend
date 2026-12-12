@@ -137,6 +137,13 @@ DELETE /api/tenancy/recovery/personal
 POST /api/tenancy/recovery/personal/reset
 GET /api/tenancy/export
 GET /api/tenancy/export/attachments/<cipher_id>/<attachment_id>
+POST /api/tenancy/keyring/binding
+GET /api/tenancy/keyring
+POST /api/tenancy/keyring/initialize
+PUT /api/tenancy/keyring/wrap
+DELETE /api/tenancy/keyring/wrap
+POST /api/tenancy/keyring/master-password
+POST /api/tenancy/keyring/step-up/start
 GET /api/settings/domains
 POST /api/settings/domains
 PUT /api/settings/domains
@@ -151,4 +158,6 @@ POST /identity/accounts/prelogin
 POST /identity/accounts/prelogin/password
 GET /identity/sso/prevalidate
 GET /identity/connect/authorize
+POST /identity/connect/authorize/keyring
+GET /identity/connect/keyring-step-up.js
 GET /identity/connect/oidc-signin

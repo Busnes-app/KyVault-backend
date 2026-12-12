@@ -10,7 +10,7 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         models::DeviceId,
-        schema::{invitations, sso_users, twofactor_incomplete, users},
+        schema::{invitations, sso_users, twofactor_incomplete, user_keyrings, users},
     },
     error::MapResult,
     sso::OIDCIdentifier,
@@ -109,6 +109,27 @@ pub struct UserPatch {
     pub api_key: Option<Option<String>>,
     pub avatar_color: Option<Option<String>>,
     pub key_id: Option<Option<KeyId>>,
+}
+
+/// The insert-only keypair write: changes no row once the account has a key.
+pub fn insert_keypair_tx(
+    conn: &mut DbConnInner,
+    uuid: &UserId,
+    stamp: &str,
+    private_key: &str,
+    public_key: &str,
+    now: NaiveDateTime,
+) -> QueryResult<usize> {
+    diesel::update(
+        users::table
+            .filter(users::uuid.eq(uuid))
+            .filter(users::enabled.eq(true))
+            .filter(users::security_stamp.eq(stamp))
+            .filter(users::private_key.is_null())
+            .filter(users::public_key.is_null()),
+    )
+    .set((users::private_key.eq(private_key), users::public_key.eq(public_key), users::updated_at.eq(now)))
+    .execute(conn)
 }
 
 /// Applies `patch` via an `UPDATE`-only statement gated on `(uuid, security_stamp)` and
@@ -235,6 +256,25 @@ impl User {
             key_id: None,
             tenant_id: None,
         }
+    }
+
+    /// Hosted: the account holds no key of any kind yet. Only the keyring initializer may write one.
+    /// A keyring wrap never exists without the keypair (`user_keyrings` is written with or after it).
+    pub fn is_uninitialised(&self) -> bool {
+        self.private_key.is_none() && self.public_key.is_none() && self.password_hash.is_empty() && self.akey.is_empty()
+    }
+
+    /// The hosted keyring wrap: `(keyring/1 envelope, key_version)`.
+    pub async fn keyring_wrap(&self, conn: &DbConn) -> Option<(String, i32)> {
+        let uuid = self.uuid.to_string();
+        conn.run(move |conn| {
+            user_keyrings::table
+                .find(uuid)
+                .select((user_keyrings::keyring_user_key, user_keyrings::key_version))
+                .first(conn)
+                .ok()
+        })
+        .await
     }
 
     pub fn check_valid_password(&self, password: &str) -> bool {
@@ -387,7 +427,8 @@ impl User {
         let twofactor_enabled = !TwoFactor::find_by_user(&self.uuid, conn).await.is_empty();
 
         // TODO: Might want to save the status field in the DB
-        let status = if self.password_hash.is_empty() {
+        // Hosted accounts get keys only through the keyring, so one with keys and no master password is set up.
+        let status = if self.password_hash.is_empty() && !(CONFIG.is_multi_tenant() && self.private_key.is_some()) {
             UserStatus::Invited
         } else {
             UserStatus::Enabled
@@ -434,6 +475,24 @@ impl User {
     /// or `tenant_id`.
     pub async fn update_active(&mut self, expected_stamp: &str, patch: UserPatch, conn: &DbConn) -> EmptyResult {
         self.update_if_unchanged(expected_stamp, Some(true), patch, conn).await
+    }
+
+    /// Hosted `POST /accounts/keys`: writes the keypair only while the row still has none.
+    pub async fn insert_keypair(&mut self, private_key: String, public_key: String, conn: &DbConn) -> EmptyResult {
+        let now = Utc::now().naive_utc();
+        let (uuid, stamp) = (self.uuid.clone(), self.security_stamp.clone());
+        let (private, public) = (private_key.clone(), public_key.clone());
+        let n: usize = conn
+            .run(move |conn| insert_keypair_tx(conn, &uuid, &stamp, &private, &public, now))
+            .await
+            .map_res("Error updating user")?;
+        if n != 1 {
+            err!("User has existing keypair")
+        }
+        self.private_key = Some(private_key);
+        self.public_key = Some(public_key);
+        self.updated_at = now;
+        Ok(())
     }
 
     /// Applies `patch` to an existing user row only if `security_stamp` (and optionally
@@ -526,7 +585,14 @@ impl User {
         Invitation::take(&self.email, conn).await; // Delete invitation if any
 
         conn.run(move |conn| {
-            diesel::delete(users::table.filter(users::uuid.eq(&self.uuid))).execute(conn).map_res("Error deleting user")
+            diesel::delete(user_keyrings::table.find(&self.uuid))
+                .execute(conn)
+                .map_res("Error deleting keyring wrap")
+                .and_then(|()| {
+                    diesel::delete(users::table.filter(users::uuid.eq(&self.uuid)))
+                        .execute(conn)
+                        .map_res("Error deleting user")
+                })
         })
         .await
     }
