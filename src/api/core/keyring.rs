@@ -295,7 +295,6 @@ fn record_binding_tx(
         sso_keyring_bindings::expires_at.eq(expires),
     );
     let update = (
-        sso_keyring_bindings::user_uuid.eq(user),
         sso_keyring_bindings::session_id.eq(session_id),
         sso_keyring_bindings::binding.eq(binding),
         sso_keyring_bindings::delivered.eq(delivered),
@@ -312,14 +311,14 @@ fn record_binding_tx(
         #[cfg(postgresql)]
         DbConnInner::Postgresql(c) => diesel::insert_into(sso_keyring_bindings::table)
             .values(values)
-            .on_conflict(sso_keyring_bindings::device_uuid)
+            .on_conflict((sso_keyring_bindings::device_uuid, sso_keyring_bindings::user_uuid))
             .do_update()
             .set(update)
             .execute(c),
         #[cfg(sqlite)]
         DbConnInner::Sqlite(c) => diesel::insert_into(sso_keyring_bindings::table)
             .values(values)
-            .on_conflict(sso_keyring_bindings::device_uuid)
+            .on_conflict((sso_keyring_bindings::device_uuid, sso_keyring_bindings::user_uuid))
             .do_update()
             .set(update)
             .execute(c),
@@ -342,12 +341,8 @@ fn claim_binding_tx(
         return Ok(None);
     }
     conn.transaction(|c| {
-        let mine = || {
-            sso_keyring_bindings::table
-                .find(device)
-                .filter(sso_keyring_bindings::user_uuid.eq(user))
-                .filter(sso_keyring_bindings::session_id.eq(session_id))
-        };
+        let mine =
+            || sso_keyring_bindings::table.find((device, user)).filter(sso_keyring_bindings::session_id.eq(session_id));
         let row: Option<(String, bool, NaiveDateTime)> = mine()
             .select((sso_keyring_bindings::binding, sso_keyring_bindings::delivered, sso_keyring_bindings::expires_at))
             .first(c)
@@ -367,11 +362,7 @@ fn claim_binding_tx(
                 sso_key_setup::session_id.eq(session_id),
                 sso_key_setup::expires_at.eq(expires),
             );
-            let update = (
-                sso_key_setup::user_uuid.eq(user),
-                sso_key_setup::session_id.eq(session_id),
-                sso_key_setup::expires_at.eq(expires),
-            );
+            let update = (sso_key_setup::session_id.eq(session_id), sso_key_setup::expires_at.eq(expires));
             match c {
                 #[cfg(mysql)]
                 DbConnInner::Mysql(c) => diesel::insert_into(sso_key_setup::table)
@@ -383,14 +374,14 @@ fn claim_binding_tx(
                 #[cfg(postgresql)]
                 DbConnInner::Postgresql(c) => diesel::insert_into(sso_key_setup::table)
                     .values(values)
-                    .on_conflict(sso_key_setup::device_uuid)
+                    .on_conflict((sso_key_setup::device_uuid, sso_key_setup::user_uuid))
                     .do_update()
                     .set(update)
                     .execute(c)?,
                 #[cfg(sqlite)]
                 DbConnInner::Sqlite(c) => diesel::insert_into(sso_key_setup::table)
                     .values(values)
-                    .on_conflict(sso_key_setup::device_uuid)
+                    .on_conflict((sso_key_setup::device_uuid, sso_key_setup::user_uuid))
                     .do_update()
                     .set(update)
                     .execute(c)?,
@@ -453,8 +444,7 @@ fn consume_proof(
     if proof == Proof::AllowanceOrStepUp
         && diesel::delete(
             sso_key_setup::table
-                .find(device)
-                .filter(sso_key_setup::user_uuid.eq(user))
+                .find((device, user))
                 .filter(sso_key_setup::session_id.eq(session_id))
                 .filter(sso_key_setup::expires_at.gt(now)),
         )
@@ -465,8 +455,7 @@ fn consume_proof(
     }
     let spent = diesel::delete(
         sso_stepup::table
-            .find(device)
-            .filter(sso_stepup::user_uuid.eq(user))
+            .find((device, user))
             .filter(sso_stepup::session_id.eq(session_id))
             .filter(sso_stepup::verified.eq(true))
             .filter(sso_stepup::expires_at.gt(now)),
@@ -750,7 +739,6 @@ fn start_step_up_tx(
         sso_stepup::expires_at.eq(expires),
     );
     let update = (
-        sso_stepup::user_uuid.eq(user),
         sso_stepup::session_id.eq(session_id),
         sso_stepup::state.eq(state),
         sso_stepup::verifier.eq(verifier),
@@ -769,14 +757,14 @@ fn start_step_up_tx(
         #[cfg(postgresql)]
         DbConnInner::Postgresql(c) => diesel::insert_into(sso_stepup::table)
             .values(values)
-            .on_conflict(sso_stepup::device_uuid)
+            .on_conflict((sso_stepup::device_uuid, sso_stepup::user_uuid))
             .do_update()
             .set(update)
             .execute(c),
         #[cfg(sqlite)]
         DbConnInner::Sqlite(c) => diesel::insert_into(sso_stepup::table)
             .values(values)
-            .on_conflict(sso_stepup::device_uuid)
+            .on_conflict((sso_stepup::device_uuid, sso_stepup::user_uuid))
             .do_update()
             .set(update)
             .execute(c),
@@ -1225,7 +1213,7 @@ pub(crate) mod db_tests {
 
     fn verified_step_up(c: &mut DbConnInner, device: &str, uid: &str, sid: &str, now: NaiveDateTime) {
         start_step_up_tx(c, device, uid, sid, &format!("{STEP_UP_PREFIX}{}", get_uuid()), "v", now).unwrap();
-        diesel::update(sso_stepup::table.find(device)).set(sso_stepup::verified.eq(true)).execute(c).unwrap();
+        diesel::update(sso_stepup::table.find((device, uid))).set(sso_stepup::verified.eq(true)).execute(c).unwrap();
     }
 
     fn code<T>(r: Result<T, Error>) -> Result<T, u16> {
@@ -1268,7 +1256,25 @@ pub(crate) mod db_tests {
                 None,
                 "expired"
             );
-            assert_eq!(sso_keyring_bindings::table.find(&d1).count().get_result::<i64>(c).unwrap(), 0);
+            assert_eq!(sso_keyring_bindings::table.find((&d1, &uid)).count().get_result::<i64>(c).unwrap(), 0);
+
+            // Two accounts sharing the same client device_uuid keep independent bindings, allowances, and step-ups.
+            record_binding_tx(c, &d1, &uid, &s1, r#"{"who":"u1"}"#, true, now).unwrap();
+            record_binding_tx(c, &d1, &other, &s2, r#"{"who":"u2"}"#, true, now).unwrap();
+            assert_eq!(
+                claim_binding_tx(c, &d1, &uid, &s1, false, now).unwrap(),
+                Some((r#"{"who":"u1"}"#.to_owned(), true, true))
+            );
+            assert_eq!(
+                claim_binding_tx(c, &d1, &other, &s2, false, now).unwrap(),
+                Some((r#"{"who":"u2"}"#.to_owned(), true, true))
+            );
+            verified_step_up(c, &d1, &uid, &s1, now);
+            verified_step_up(c, &d1, &other, &s2, now);
+            assert!(consume_proof(c, &d1, &uid, &s1, Proof::AllowanceOrStepUp, now).unwrap());
+            assert!(consume_proof(c, &d1, &other, &s2, Proof::AllowanceOrStepUp, now).unwrap());
+            assert!(consume_proof(c, &d1, &uid, &s1, Proof::StepUp, now).unwrap());
+            assert!(consume_proof(c, &d1, &other, &s2, Proof::StepUp, now).unwrap());
 
             let flow = |delivered| KeyringFlow {
                 keyring_pk: "pk".into(),
@@ -1573,7 +1579,7 @@ pub(crate) mod db_tests {
                     }
                     Err(status) => {
                         assert!(!admitted && status == 403, "{case} refused with {status}");
-                        let left = sso_keyring_bindings::table.find(&d).count().get_result::<i64>(c).unwrap();
+                        let left = sso_keyring_bindings::table.find((&d, &uid)).count().get_result::<i64>(c).unwrap();
                         assert_eq!(left, 1, "{case}: the binding stays unclaimed");
                     }
                 }

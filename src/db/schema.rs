@@ -302,7 +302,7 @@ table! {
 }
 
 table! {
-    sso_keyring_bindings (device_uuid) {
+    sso_keyring_bindings (device_uuid, user_uuid) {
         device_uuid -> Text,
         user_uuid -> Text,
         session_id -> Text,
@@ -313,7 +313,7 @@ table! {
 }
 
 table! {
-    sso_key_setup (device_uuid) {
+    sso_key_setup (device_uuid, user_uuid) {
         device_uuid -> Text,
         user_uuid -> Text,
         session_id -> Text,
@@ -322,7 +322,7 @@ table! {
 }
 
 table! {
-    sso_stepup (device_uuid) {
+    sso_stepup (device_uuid, user_uuid) {
         device_uuid -> Text,
         user_uuid -> Text,
         session_id -> Text,
