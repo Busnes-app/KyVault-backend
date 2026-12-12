@@ -32,20 +32,21 @@ func (e *StatusError) Error() string {
 
 // Client is safe for concurrent use.
 type Client struct {
-	base   string
-	secret string
-	http   http.Client
+	base       string
+	secret     string
+	staffOrgID string
+	http       http.Client
 }
 
 // New returns a client for baseURL. httpClient may be nil (15 s timeout); redirects are
 // refused whatever client is passed, so the bearer secret goes nowhere else.
-func New(baseURL, secret string, httpClient *http.Client) (*Client, error) {
+func New(baseURL, secret, staffOrgID string, httpClient *http.Client) (*Client, error) {
 	baseURL = strings.TrimRight(baseURL, "/")
 	u, err := url.Parse(baseURL)
 	if err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
 		return nil, fmt.Errorf("vaultapi: invalid base URL %q", baseURL)
 	}
-	c := &Client{base: baseURL, secret: secret, http: http.Client{Timeout: 15 * time.Second}}
+	c := &Client{base: baseURL, secret: secret, staffOrgID: staffOrgID, http: http.Client{Timeout: 15 * time.Second}}
 	if httpClient != nil {
 		c.http = *httpClient
 	}
@@ -280,6 +281,7 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.secret)
+	req.Header.Set("X-Ky-Staff-Org-ID", c.staffOrgID)
 	req.Header.Set("Accept", "application/json")
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")

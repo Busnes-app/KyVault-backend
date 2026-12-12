@@ -26,7 +26,7 @@ func TestPQTLSDefaultNegotiatesHybrid(t *testing.T) {
 
 	httpClient := srv.Client()
 	httpClient.Timeout = 10 * time.Second
-	c, err := New(srv.URL, secret, httpClient)
+	c, err := New(srv.URL, secret, "staff", httpClient)
 	if err != nil {
 		t.Fatal(err)
 	}

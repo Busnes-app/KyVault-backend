@@ -30,6 +30,10 @@ KyVault-backend is the Busnes-app Vaultwarden fork, with a Go directory-sync wor
   publishing workflows; `scripts/check-public-image-features.sh` refuses either
   feature there and `scripts/test-check-public-image-features.sh` proves it.
 - Multi-tenant replicas and the worker require the same `KY_STAFF_ORG_ID`.
+  Require exactly one matching `X-Ky-Staff-Org-ID` on every private tenancy call
+  except health, including cleanup reads. Reject mismatches with 412 before DB access.
+  Drain legacy workers before upgrading replicas, then start the upgraded worker
+  (see `MULTI_TENANCY.md`).
   Only active, enabled staff snapshots in the original served cell may apply.
   Keep staff out of tenant fencing, purge, prefix sweeps and purge finalization,
   including cleanup queued before configuration. Exclude staff prefix sweeps before

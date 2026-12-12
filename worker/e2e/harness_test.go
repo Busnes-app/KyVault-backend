@@ -173,7 +173,8 @@ func callErr(method, u string, hdr map[string]string, body []byte) (resp, error)
 
 func internal(t *testing.T, base, method, path string, body any) resp {
 	t.Helper()
-	hdr := map[string]string{"Authorization": "Bearer " + internalToken, "Content-Type": "application/json"}
+	hdr := bearer(internalToken)
+	hdr["X-Ky-Staff-Org-ID"] = staffOrgID
 	var raw []byte
 	if body != nil {
 		raw, _ = json.Marshal(body)

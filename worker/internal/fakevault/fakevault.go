@@ -58,7 +58,7 @@ func New(t *testing.T) *Vault {
 }
 
 func (v *Vault) Client(t *testing.T) *vaultapi.Client {
-	c, err := vaultapi.New(v.URL, Secret, nil)
+	c, err := vaultapi.New(v.URL, Secret, v.StaffOrgID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -137,6 +137,19 @@ Two processes share one PostgreSQL database:
   longer lifetime), and `export_only` sessions stay capped at ≤ 15 min with no refresh token.
   Single-tenant mode keeps upstream Vaultwarden lifetimes unchanged.
 
+### Required upgrade order for staff protection (multi-tenant only)
+
+1. Stop **every** legacy worker and prevent restarts. Confirm all worker processes have
+   exited and no storage deletes are in flight. A worker may already hold a cleanup page
+   containing the staff `tenant_prefix`. Refusing its later acknowledgement cannot undo
+   a deletion. Inspect pending staff sweeps before proceeding.
+2. With workers stopped, upgrade **all** vault replicas, including failover targets.
+   Check each private `GET health` directly and verify its `staff_org_id` against the
+   deployment's `KY_STAFF_ORG_ID`. Keep old replicas out of rotation.
+3. Start the upgraded worker with that same ID and verify `/readyz`. Do not restart a
+   legacy worker. The `ky-kubernetes` worker Deployment uses `Recreate`, which orders
+   worker replacement only. It does not enforce this sequence across Deployments.
+
 ### Startup refuses to run multi-tenant without
 
 A build compiled with the private `hosted` Cargo feature, whose `SSO_AUTHORITY` must be exactly
@@ -239,6 +252,13 @@ Mounted at a fixed path (not under `DOMAIN`'s base path). Each call needs
 and an unset or weak one gets `503`. After 10 failed checks in a minute a peer address gets
 `429` before its secret is compared, until the minute is over. Calls naming an org outside
 `KY_CELLS` get `403` (C5).
+
+Every call except `GET health` also requires exactly one
+`X-Ky-Staff-Org-ID: $KY_STAFF_ORG_ID` header, including `GET cleanup/pending` and
+operator calls to `storage/repair-seq`. After bearer authentication the receiving
+replica compares the value with its configured ID, case-sensitively. A missing, repeated
+or different value returns `412` before any operation runs or cleanup page is issued.
+Check the worker and each replica's configuration before retrying.
 
 | Route | Does |
 | --- | --- |
